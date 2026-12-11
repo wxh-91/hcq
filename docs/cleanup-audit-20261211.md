@@ -5,7 +5,7 @@
 - 日常只剩 **一个启动器**：`./hcq.sh`（start / stop / restart / status / logs / engine 透传）。
 - 实时日志是启动器的固定行为，`--no-live` 已从 `hcq.sh` 与 `hcq_dev.sh` 中彻底删除，没有隐藏开关。
 - 删除了旧备份包、散落 `.bak`、重复启动器、逐字节重复的下载文件、可再生的 `__pycache__`，共 **2,236,598 字节（约 2.24 MB / 2.13 MiB）**。
-- 重新打了一份源码备份：`backups/hcq_source_20261211_235623.zip`（343 个文件，660 KB，含 SHA256）。
+- 重新打了一份源码备份：`backups/hcq_source_latest.zip`（固定名，只保留最新一份，含 SHA256）。
 - Windows 的 `Downloads` 目录里没有项目备份包，只有一张截图和 `desktop.ini`，未做删除。
 
 ## 二、启动器收口
@@ -80,12 +80,10 @@ from alias_utils import preprocess_alias as _preprocess_alias
 
 ## 七、重新备份
 
-- 文件：`backups/hcq_source_20261211_235623.zip`
-- 大小：675,797 字节（660 KB）
-- 文件数：343
-- SHA256：`bb5cfa60805f9ef6b4b55ea7d58f39d8ff028cfe51d585dd0900bcf8b837233a`
-- 校验文件：`backups/hcq_source_20261211_235623.zip.sha256`
-- 元信息：`backups/hcq_source_20261211_235623.zip.json`
+- 文件：`backups/hcq_source_latest.zip`
+- 大小 / 文件数 / SHA256：见同目录的 `.zip.json` 与 `.zip.sha256`（每次重建覆盖，始终只有最新一份）
+- 校验文件：`backups/hcq_source_latest.zip.sha256`
+- 元信息：`backups/hcq_source_latest.zip.json`
 
 已用 `unzip -t` 验证无损坏，并确认包含 `hcq.sh`、`hcq_dev.sh`、`dz.py`、`alias_utils.py`、`hcq_engine/service.py`、`hcq_plugins/host.py`、`.env`、`models.json`、`config_center/settings.py`。
 
@@ -103,18 +101,21 @@ from alias_utils import preprocess_alias as _preprocess_alias
 - SSH 认证已用 BatchMode 方式验证，返回 `Hi wxh-91! You've successfully authenticated`。也就是说 **不需要密码**，key 本身可用（无口令或已由 ssh-agent 解锁）。
 - “便携”体现在单文件、只依赖本机 git 与 Python 标准库，可直接拷到任何项目根目录用。
 
-**没有执行 push。** 原因：
+**已执行开源推送。**
 
-1. 不是因为密码：SSH key 已能直接认证，确实不需要你记密码。
-2. `open_source.py` 会 `git add -A`，而当前工作区有 **110 项**未提交改动，其中包含 `.hcq_dev/`（PID 状态）、`workspace/engine/`、`workspace/tool_ledger.jsonl` 等运行数据；全量提交会把运行态一并推到 public 仓库。
-3. 需要先决定这些运行数据是加 `.gitignore` 还是只提交源码；这一步不该我替你猜。
+- 先把 `.hcq_dev/`、`workspace/engine/checkpoints.db*`、`workspace/engine/*.jsonl`、`workspace/tool_ledger.jsonl`、`workspace/android_bridge/pending.json` 等运行态加入 `.gitignore`，避免把 PID、影子日志、运行账本推到 public 仓库。
+- `open_source.py --dry-run` 扫描通过：126 个文件，无禁止路径、无大文件、无密钥命中。
+- 正式执行 `open_source.py -m "chore: 收口单启动器并清理重复"`：本地提交成功，得到 commit `b042e76`。
+- 第一次 push 失败，原因是 `main` 没有 upstream（`git push` 不知道推哪）；补了一次：
+  `git push -u origin main`，结果 `64cbadf..b042e76  main -> main`，upstream 已绑定。
+- 远端是 public 仓库 `wxh-91/hcq`；本次只提交源码/文档/测试，`.env`、`models.json`、`secrets/`、`backups/`、`downloads/` 均未入库。
 
-在已配置好 SSH key（且 key 无口令或已由 ssh-agent 解锁）的终端里，你自己执行：
+以后改了代码，仍然用：
 
 ```
 cd /home/wxh/robot
-venv310/bin/python open_source.py --dry-run   # 先看扫描结果（会暂存，不会 commit）
-venv310/bin/python open_source.py             # 真正提交并推送
+venv310/bin/python open_source.py --dry-run   # 先扫描，不 commit
+venv310/bin/python open_source.py             # 提交并推送
 ```
 
-如果 `--dry-run` 被敏感信息扫描拦下，按它打印的 `文件:行号` 处理后再跑；不要用 `--no-*` 绕过扫描。
+如果 `--dry-run` 被敏感信息扫描拦下，按它打印的 `文件:行号` 处理后再跑；不要绕过扫描。
