@@ -6,7 +6,7 @@
     只拿到 url / app_name 这类参数，看不到用户说了什么。ai.py 在每轮对话
     入口用 set_utterance(prompt) 写入当前协程的 ContextVar，
     工具层再用 get_utterance() 取回。ContextVar 是按协程隔离的，
-    多用户并发（飞书 + QQ）不会串味。
+    多请求并发不会串味。
 
 安全默认：取不到原话时返回空串 —— 空串意味着"用户没说过"，校验器一律从严。
 """

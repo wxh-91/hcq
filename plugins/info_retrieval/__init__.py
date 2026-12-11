@@ -18,7 +18,7 @@ import json
 import re
 from urllib.parse import quote
 
-from aup_core import aup_tool
+from aup_core import AUPError, aup_tool
 
 # 所有网络请求的硬超时（秒）
 _NET_TIMEOUT = 15
@@ -48,6 +48,8 @@ def _safe(fn):
             return await asyncio.wait_for(fn(*args, **kwargs), timeout=_NET_TIMEOUT)
         except asyncio.TimeoutError:
             return _err("请求超时（%s 秒），请稍后重试" % _NET_TIMEOUT)
+        except AUPError:
+            raise
         except Exception as e:
             msg = str(e) or type(e).__name__
             return _err("请求失败：%s" % msg[:150])
@@ -160,12 +162,14 @@ async def read_webpage(url: str) -> str:
 
     downloaded = trafilatura.fetch_url(url)
     if not downloaded:
-        return _err("无法获取网页内容（可能不可达或被反爬拦截）")
+        raise AUPError("WEB_FETCH_FAILED", "无法获取网页内容（可能不可达或被反爬拦截）",
+                       suggestion="请换源站或稍后重试")
     text = trafilatura.extract(
         downloaded, include_comments=False, include_tables=False, include_images=False
     )
     if not text or not text.strip():
-        return _err("网页无正文可提取")
+        raise AUPError("WEB_NO_CONTENT", "网页无正文可提取",
+                       suggestion="请换一个正文页面")
     content = text.strip()[:_MAX_TEXT]
     return _ok({"success": True, "content": content})
 

@@ -169,7 +169,8 @@ async def regex_extract(text: str, pattern: str) -> str:
     try:
         matches = re.findall(pattern, text)
     except re.error as e:
-        return "正则错误：%s" % e
+        raise AUPError("REGEX_INVALID", "正则错误：%s" % e,
+                       suggestion="请检查正则表达式语法")
     if not matches:
         return "未匹配到任何结果（pattern=%s）" % pattern[:100]
     shown = []
@@ -250,17 +251,21 @@ def _navigate(obj, path: str):
 async def json_query(filepath: str, json_path: str) -> str:
     try:
         if not os.path.exists(filepath):
-            return "文件不存在：%s" % filepath
+            raise AUPError("FILE_NOT_FOUND", "文件不存在：%s" % filepath,
+                           suggestion="请检查 JSON 文件路径")
         with open(filepath, encoding="utf-8") as f:
             obj = json.load(f)
     except json.JSONDecodeError as e:
-        return "JSON 解析失败：%s" % e
+        raise AUPError("JSON_PARSE_FAILED", "JSON 解析失败：%s" % e,
+                       suggestion="请检查 JSON 文件格式")
     except Exception as e:
-        return "读取失败：%s" % type(e).__name__
+        raise AUPError("FILE_READ_FAILED", "读取失败：%s" % type(e).__name__,
+                       suggestion="请检查文件权限")
     try:
         val = _navigate(obj, json_path)
     except (KeyError, IndexError, TypeError) as e:
-        return "路径未命中（%s）：%s" % (json_path, e)
+        raise AUPError("JSON_PATH_MISS", "路径未命中（%s）：%s" % (str(json_path)[:200], e),
+                       suggestion="请检查 json_path 表达式")
     if isinstance(val, (dict, list)):
         return _clip(json.dumps(val, ensure_ascii=False, indent=2))
     return str(val)

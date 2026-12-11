@@ -4,9 +4,9 @@
 设计：
 - 平时只做两件事：增量读日志文件（记录 offset，不重读历史）、轻量读 /proc 指标。
 - 只有命中 policies.RULES 时才产出 SecurityEvent 交给 enforcer —— 完整逻辑
-  （AI 介入、QQ 推送、动作执行）全部延迟 import，绝不在空闲时拖慢主程序。
+  （AI 介入、本地报警、动作执行）全部延迟 import，绝不在空闲时拖慢主程序。
 - 后台循环：asyncio.Task，每 interval 秒 scan_once() 一次；脱离 dz.py 的
-  QQ 消息驱动，进程内自启动。
+  聊天消息驱动，进程内自启动。
 """
 from __future__ import annotations
 
@@ -174,7 +174,7 @@ def scan_once(
 
 
 # ---------------------------------------------------------------------------
-# 后台循环（脱离 QQ 消息驱动，asyncio.Task）
+# 后台循环（进程内 asyncio.Task）
 # ---------------------------------------------------------------------------
 from config_center import get_config
 

@@ -137,8 +137,65 @@ def _coerce_kwargs_types(params_schema: Optional[dict], kwargs: dict) -> dict:
     return out
 
 
+_ERROR_PREFIXES = (
+    "❌", "错误：", "错误:", "失败：", "失败:", "参数错误", "参数值错误",
+    "执行失败", "执行异常", "读取失败", "写入失败", "删除失败", "下载失败", "解析失败",
+    "正则错误", "文件不存在", "路径不存在", "命令执行失败", "命令执行超时", "Windows 命令执行失败",
+    "发送失败", "发送异常", "工具执行失败", "工具执行超时", "超时：", "超时:",
+    "脚本执行超时", "凭证操作超时", "凭证脚本调用失败", "凭证脚本输出异常",
+    "探针执行失败", "探针调用异常", "DOM 探针执行失败", "DOM 探针调用异常",
+    "请求失败", "获取状态失败", "操作失败", "权限不足", "缺少必填参数",
+    "已拒绝执行", "工具加载失败",
+    "Traceback (most recent call last)", "ERROR:", "Error:", "[ERROR]",
+)
+
+
+def _extract_error_message(raw: Any) -> str:
+    """识别裸字符串/业务字典里的错误特征；返回错误文本，空串表示不是错误。"""
+    if isinstance(raw, dict):
+        if raw.get("success") is False:
+            return str(raw.get("error") or raw.get("message") or "工具返回 success=false")[:1200]
+        if str(raw.get("status") or "").lower() in ("error", "failed", "failure"):
+            return str(raw.get("error") or raw.get("message") or "工具返回 error 状态")[:1200]
+        return ""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    if text.startswith("❌"):
+        return text[:1200]
+    if text[:1] in "{[":
+        try:
+            obj = json.loads(text)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            msg = _extract_error_message(obj)
+            if msg:
+                return msg
+    if text.startswith(_ERROR_PREFIXES):
+        return text[:1200]
+    # 只认“紧邻的 JSON 解析/读取失败”，避免正常文本“JSON 文件解析成功，没有失败”误伤
+    if re.match(r"^JSON[^\n]{0,12}(?:解析|读取)失败", text):
+        return text[:1200]
+    # 只认字符串开头就是 status/error_code 错误信封；正文任意位置出现不算
+    if re.match(r"^(?:status|error_code)\s*[:=]\s*(?:error|failed|failure|TOOL_TIMEOUT)\b", text, re.I):
+        return text[:1200]
+    return ""
+
+
 def coerce_result(raw: Any, tool_name: str, chain: List[str]) -> AUPResult:
     """出参收口：任何返回值 -> AUPResult（非 AUP 返回自动包装 / 自动校验）。"""
+    error_text = _extract_error_message(raw)
+    if error_text:
+        raise AUPError(
+            "TOOL_EXECUTION_FAILED",
+            "%s 返回错误结果：%s" % (tool_name, error_text),
+            detail={"tool": tool_name, "raw_type": type(raw).__name__},
+            fallback_chain=chain,
+            suggestion=error_text,
+        )
     if isinstance(raw, AUPResult):
         problems = validate_result(raw.to_dict())
         if problems:
@@ -158,7 +215,7 @@ def coerce_result(raw: Any, tool_name: str, chain: List[str]) -> AUPResult:
             )
         raw.setdefault("fallback_chain", chain)
         return AUPResult.from_dict(raw)
-    # 裸返回值（str/int/...）自动包装
+    # 裸返回值（str/int/...）自动包装：错误特征已在前面拦截
     return AUPResult(status=STATUS_OK, data=raw, error_code=ERROR_CODE_OK,
                      fallback_chain=chain)
 

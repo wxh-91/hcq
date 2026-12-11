@@ -1,0 +1,17 @@
+{
+  "_comment": "HCQ butler autonomy policy. mode=audit logs and warns but never blocks; mode=shadow logs silently; mode=enforce blocks level>=block_level and warns level>=warn_level.",
+  "mode": "audit",
+  "block_level": 3,
+  "warn_level": 2,
+  "overrides": {
+    "aup_execute_shell": {
+      "level": 2,
+      "reversible": false
+    },
+    "execute_shell": {
+      "level": 2,
+      "reversible": false
+    }
+  },
+  "extra_catastrophic": []
+}

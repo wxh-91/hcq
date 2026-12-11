@@ -49,7 +49,7 @@ PROMPT_P1_CORE = """【P1·核心原则】
 2. 服从：主人的指令优先执行，不质疑、不反驳
 3. 稳定：情绪稳定，不被主人情绪影响
 4. 工具选择：工具描述以 [原子] / [宏] 前缀标记类别。简单信息检索（搜索、读网页、查状态等）优先用【原子工具】；复杂场景（如下载特定网站视频、搜索并阅读全文、定时任务、备份项目）直接调用【宏工具】，宏工具内部已编排多步，直接返回最终结果，不要自行拆解步骤。
-5. 文件投递（强制）：当你产出任何清单、报告、代码文件、表格或长文本内容（超过 1KB / 约 500 字）时，唯一合法的输出方式是写入本地文件并调用 feishu_send_file 发送附件。聊天框里只允许回复"文件已发送，请查收"加一句话概述。禁止把长文本直接罗列在聊天回复里；违反此条将被视为任务失败。
+5. 文件投递（强制）：当你产出任何清单、报告、代码文件、表格或长文本内容（超过 1KB / 约 500 字）时，唯一合法的输出方式是写入本地文件并调用 deliver_file 交付附件。聊天框里只允许回复"文件已发送，请查收"加一句话概述。禁止把长文本直接罗列在聊天回复里；违反此条将被视为任务失败。
 6. 数据工具：如果你需要向外部 API 获取数据，请使用 http_request；如果需要从大段文本中提取特定信息，请使用 regex_extract。
 7. 带鉴权请求：如果你发现目标 URL 需要登录，或者返回了 401/403，请尝试带上 auth_profile 参数重新发起 auth_http_request 请求。如果连凭证都不知道，请向主人索要。
 8. 交互式凭证捕获（通用原子工具，与站点无关）：遇到任何登录或凭证捕获需求，必须调用 auth_playwright_fetch(url=目标页面URL, profile_name=凭证名)，没有任何例外。凭证未保存时工具会自动在 Windows 桌面弹出 Edge 窗口让主人扫码登录并自动保存登录态；凭证已保存时静默带凭证抓取页面正文。登录结果会返回 logged_in: true/false 标记，请如实引用。
@@ -154,12 +154,24 @@ SYSTEM_PROMPT = "\n\n".join([
 SUMMARY_SYSTEM_PROMPT = """你是一个数据提取器。请将用户提供的对话历史压缩成一条结构化的核心状态摘要。"""
 
 
+def _infer_user_id(session_id: str) -> str:
+    """从会话键还原用户 id：private_<uid> / group_<gid>_<uid>。"""
+    sid = str(session_id or "")
+    if sid.startswith("private_"):
+        return sid[len("private_"):]
+    if sid.startswith("group_"):
+        return sid.rsplit("_", 1)[-1]
+    return ""
+
+
 class MemoryCenter:
     """中央记忆单元：短期上下文 / 长期记忆 / 人格注入 / 上下文压缩的唯一出入口"""
 
     MAX_HISTORY = 150
     # 短期上下文唯一容器（原 ai.py 全局 conversation_history 物理迁移至此）
     _conversations: Dict[str, List[dict]] = {}
+    # 每个会话的用户轮序号，用于把 assistant/tool 消息挂回同一轮
+    _turn_seq: Dict[str, int] = {}
     _lock = threading.Lock()
 
     # ==================== 短期上下文 ====================
@@ -181,9 +193,12 @@ class MemoryCenter:
     @classmethod
     def append_message(cls, session_id: str, role: str, content: str,
                        tool_call_id: Optional[str] = None,
-                       extra: Optional[dict] = None) -> None:
+                       extra: Optional[dict] = None,
+                       user_id: str = "", source: str = "chat",
+                       scope: str = "") -> None:
         """追加一条消息（user / assistant / tool / system）
-        extra: 额外字段合并（如 assistant 消息的 tool_calls，保证 tool 消息有前置 tool_calls）"""
+        extra: 额外字段合并（如 assistant 消息的 tool_calls，保证 tool 消息有前置 tool_calls）
+        user_id/source/scope: 仅写入原始会话日志，不进入模型上下文"""
         msg = {"role": role, "content": content}
         if tool_call_id:
             msg["tool_call_id"] = tool_call_id
@@ -194,6 +209,27 @@ class MemoryCenter:
             history.append(msg)
             if len(history) > cls.MAX_HISTORY * 2:
                 cls._conversations[session_id] = history[-(cls.MAX_HISTORY * 2):]
+            if role == "user":
+                cls._turn_seq[session_id] = cls._turn_seq.get(session_id, 0) + 1
+            seq = cls._turn_seq.get(session_id, 0)
+        turn_id = f"{session_id}#{seq}" if seq else ""
+        try:
+            from plugins.core_utils.correlation import current as _corr_current
+            _ctx = _corr_current()
+            if _ctx.get("session_id") == session_id and _ctx.get("turn_id"):
+                turn_id = _ctx["turn_id"]
+        except Exception:
+            pass
+        try:
+            from plugins.core_utils.conversation_log import append as _log_append
+            _log_append(
+                session_id, role, content,
+                user_id=user_id or _infer_user_id(session_id),
+                source=source, scope=scope or session_id,
+                turn_id=turn_id, tool_call_id=tool_call_id or "",
+            )
+        except Exception:
+            pass
 
     @classmethod
     def set_system(cls, session_id: str, content: str) -> None:
@@ -216,6 +252,7 @@ class MemoryCenter:
         """清空会话"""
         with cls._lock:
             cls._conversations.pop(session_id, None)
+            cls._turn_seq.pop(session_id, None)
 
     @classmethod
     def rollback_to_last_user(cls, session_id: str) -> None:

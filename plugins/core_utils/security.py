@@ -16,7 +16,7 @@ import json
 import logging
 from datetime import datetime
 from typing import Tuple
-from cl import FEISHU_ADMIN_OPEN_ID, is_main_admin
+from cl import is_main_admin, is_local_sandbox_session
 from plugins.core_utils.trust import (
     consume_search_call, danger_allowed, get_context, is_trusted_local, verify_mobile_key,
 )
@@ -75,6 +75,11 @@ def log_audit(tool_name: str, args, sender_id: str, result: str,
     - "denied"：权限拒绝
     """
     try:
+        try:
+            from plugins.core_utils.correlation import current as _corr_current
+            _ctx = _corr_current()
+        except Exception:
+            _ctx = {}
         record = {
             "ts": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
             "tool": tool_name,
@@ -84,6 +89,9 @@ def log_audit(tool_name: str, args, sender_id: str, result: str,
             "elapsed": round(elapsed, 3),
             "result_preview": (result or "")[:200],
         }
+        for _key in ("session_id", "user_id", "turn_id"):
+            if _ctx.get(_key):
+                record[_key] = _ctx[_key]
         with open(AUDIT_LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception as e:
@@ -94,7 +102,7 @@ def check_permission(tool_name: str, sender_id: str, default_admin: str) -> Tupl
     """统一权限检查。返回 (allowed, reason)。
 
     高危工具放行身份（P0 信任边界，前缀旁路已废弃）：
-    1. 远程主管理员：QQ DEFAULT_ADMIN / 飞书 FEISHU_ADMIN_OPEN_ID（含 crc32 映射）；
+    1. 主管理员：DEFAULT_ADMIN（cl.py 常量）；
     2. 本机回环请求：操作者即机主；
     3. 非回环请求：必须携带与 MOBILE_API_KEY 一致的移动端专属 Key。
     会话带 test_sandbox_123_ 前缀不再赋予任何高危权限。
@@ -123,8 +131,12 @@ def check_tool_roles(tool_name: str, roles, sender_id: str) -> Tuple[bool, str]:
         )
     if role:
         return False, "未知角色 %s，无权调用工具 %s" % (role, tool_name)
-    # 兼容旧通道：无角色时只按既有可信边界推导为 admin
-    if is_main_admin(sender_id) or is_trusted_local(ctx.get("host", "")) or verify_mobile_key(ctx.get("api_key", "")):
+    # 兼容旧通道：无角色时按既有可信边界推导为 admin。
+    # 本机沙盒/DSH 桌面会话的 sender_id 带 test_sandbox_123_ 前缀；它是
+    # 127.0.0.1 本地控制面，角色白名单按 admin 处理。高危工具仍由
+    # check_permission/danger_allowed 独立拦截，不因这个前缀放行。
+    if (is_main_admin(sender_id) or is_local_sandbox_session(sender_id)
+            or is_trusted_local(ctx.get("host", "")) or verify_mobile_key(ctx.get("api_key", ""))):
         if "admin" in allowed_roles:
             return True, ""
         return False, "admin 身份无权调用工具 %s" % tool_name

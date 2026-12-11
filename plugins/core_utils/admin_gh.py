@@ -8,7 +8,7 @@ def add_admin(sender_id, new_admin):
     if str(sender_id) != DEFAULT_ADMIN:
         return "权限不足，只有主管理员可以设置管理员"
     if not new_admin.isdigit():
-        return "请输入正确的QQ号"
+        return "请输入正确的账号"
     admins = memory.get("admin_list", [])
     if new_admin not in admins:
         admins.append(new_admin)

@@ -1,4 +1,6 @@
 import asyncio
+import os
+import signal
 import platform, datetime
 
 # 尝试导入 psutil，如果没有装就提示
@@ -28,6 +30,17 @@ async def system_status():
         )
     except Exception as e:
         return f"获取状态失败: {str(e)}"
+
+def _kill_group(proc) -> None:
+    """杀整个进程组，避免 sh -c 的子命令在超时后继续挂着。"""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
 
 async def execute_shell(cmd):
     """异步执行shell命令，带15秒超时控制（原生异步，不依赖subprocess）"""
@@ -60,7 +73,8 @@ async def execute_shell(cmd):
         proc = await asyncio.create_subprocess_shell(
             cmd,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         try:
             # 设置15秒超时，等待命令执行完毕
@@ -73,13 +87,12 @@ async def execute_shell(cmd):
                 output = output[:2000] + "\n... (内容过长已截断)"
             return f"执行成功\n{output}"
         except asyncio.TimeoutError:
-            # 超时后先温和终止，再强制杀死
-            proc.terminate()   # SIGTERM
+            # 超时后杀掉整个进程组（含 sh -c 派生的子命令），不留孤儿进程
+            _kill_group(proc)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=3)
             except asyncio.TimeoutError:
-                proc.kill()    # SIGKILL
-                await proc.wait()
+                pass
             return "命令执行超时（超过15秒）"
     except Exception as e:
         return f"执行失败: {str(e)}"

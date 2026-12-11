@@ -97,11 +97,21 @@ async def _run_via_subprocess_exec(cmd: str, timeout_sec: float) -> tuple:
 
 
 def _run_via_subprocess_run(cmd: str, timeout_sec: float) -> tuple:
-    """降级通道 3：同步 subprocess.run 兜底（最差但最快）。"""
-    res = subprocess.run(
-        cmd, shell=True, capture_output=True, text=True, timeout=timeout_sec
+    """降级通道 3：同步执行兜底；超时杀整个进程组，不能只杀 sh。"""
+    proc = subprocess.Popen(
+        cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=True,
     )
-    return res.returncode, res.stdout, res.stderr
+    try:
+        out, err = proc.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        try:
+            proc.communicate(timeout=3)
+        except Exception:
+            pass
+        raise TimeoutError("channel-3(subprocess_run) 超时 %.1fs" % timeout_sec)
+    return proc.returncode, out, err
 
 
 def _fix_missing_newlines(cmd: str) -> str:
@@ -224,8 +234,17 @@ async def aup_run_bash_script(script_content: str, timeout: int = 30) -> AUPResu
             fallback_chain=chain,
             suggestion="脚本执行失败，请检查脚本语法或超时参数",
         ) from e
-    # 输出校验：空输出/纯错误信息判定
-    cleaned = _sanitize_output(raw or "", "script")
+    # 输出校验：空输出/错误文本判定；script_runner 的超时/失败是裸错误字符串，
+    # 不能在这里被包装成 status=ok
+    raw_text = str(raw or "")
+    if raw_text.strip().startswith(("错误：", "错误:", "失败：", "失败:")):
+        raise AUPError(
+            "SCRIPT_FAILED",
+            raw_text.strip()[:800],
+            fallback_chain=chain,
+            suggestion="请检查脚本语法、命令可达性或 timeout 参数",
+        )
+    cleaned = _sanitize_output(raw_text, "script")
     if not cleaned:
         cleaned = "（脚本执行完成，无有效输出）"
     return AUPResult(

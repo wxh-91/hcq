@@ -33,7 +33,17 @@ async def run_shell(command: str = "", shell: str = "powershell", timeout: int =
 
     result = winenv.win_call(winenv.WIN_SHELL_SCRIPT, payload)
     status = result.get("status")
-    if status in ("ok", "error", "timeout"):
+    exit_code = result.get("exit_code")
+    if status != "ok" or exit_code not in (0, "0", None):
+        note = result.get("note") or result.get("error") or result.get("stderr") or "未知错误"
+        code = "WIN_SHELL_TIMEOUT" if status == "timeout" else "WIN_SHELL_FAILED"
+        raise AUPError(
+            code,
+            "win_shell 执行失败：status=%s exit_code=%s %s" % (status, exit_code, str(note)[:500]),
+            detail={"status": status, "exit_code": exit_code, "stderr": str(result.get("stderr") or "")[:500]},
+            suggestion="请检查 Windows 解释器路径与命令本身",
+        )
+    if status == "ok":
         lines = [
             "Windows 命令执行结果",
             "shell: %s | 退出码: %s | 管理员权限: %s | 耗时: %sms | 提权通道: %s" % (
@@ -52,4 +62,5 @@ async def run_shell(command: str = "", shell: str = "powershell", timeout: int =
         if result.get("note"):
             lines.append("备注: %s" % result.get("note"))
         return "\n".join(lines)
-    return "Windows 命令执行失败: %s" % (result.get("error") or result.get("output") or "未知错误")
+    raise AUPError("WIN_SHELL_FAILED", "Windows 命令执行失败",
+                   suggestion="请检查 Windows 解释器路径与命令本身")

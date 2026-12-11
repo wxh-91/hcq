@@ -11,7 +11,10 @@ import logging
 logger = logging.getLogger(__name__)
 
 EPISODIC_FILE = _ROOT + "/episodic.log"
-WRITE_INTERVAL = 15
+try:
+    WRITE_INTERVAL = int(os.environ.get("HCQ_EPISODIC_INTERVAL", "15"))
+except ValueError:
+    WRITE_INTERVAL = 15
 
 
 def _today() -> str:

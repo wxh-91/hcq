@@ -3,6 +3,7 @@ import asyncio
 import aiofiles
 import subprocess, datetime, shutil
 import logging
+from aup_core import AUPError
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = os.path.expanduser('~/robot')  # 使用波浪号表示用户主目录下的 robot 文件夹
@@ -108,7 +109,8 @@ async def read_file(filepath, max_len=12000, retries=2, mode="raw"):
             return content
         except (PermissionError, FileNotFoundError, OSError) as e:
             if attempt == retries:
-                return f'读取失败（重试{retries}次）: {str(e)}'
+                raise AUPError("FILE_READ_FAILED", f'读取失败（重试{retries}次）: {str(e)[:500]}',
+                               suggestion="请检查路径是否存在且权限足够")
             await asyncio.sleep(0.2)
 
 async def write_file(filepath, content, backup=True, retries=2):
@@ -131,6 +133,12 @@ async def write_file(filepath, content, backup=True, retries=2):
             # ★ 只在原文件已存在时才备份 ★
             if backup and os.path.exists(real_path):
                 await asyncio.to_thread(shutil.copy2, real_path, real_path + '.bak')
+                try:
+                    # [butler] 把已有 .bak 纳入统一 undo 台账，不额外复制文件
+                    from plugins.core_utils.butler.undo import register_backup
+                    register_backup(real_path + '.bak', real_path, reason='write_file')
+                except Exception as _undo_err:
+                    logger.warning("[butler] undo 登记失败（不影响写入）: %s", _undo_err)
             async with aiofiles.open(real_path, 'w', encoding='utf-8') as f:
                 await f.write(content)
             return f'已写入 {filepath}'

@@ -21,7 +21,7 @@ from urllib.parse import urlparse, urljoin
 
 import aiohttp
 
-from aup_core import AUPResult, aup_tool
+from aup_core import AUPError, AUPResult, aup_tool
 from plugins.core_utils import file_delivery
 
 logger = logging.getLogger("plugins.crawler")
@@ -163,6 +163,14 @@ async def crawl_video_link(url: str) -> str:
     url = _resolve_site_url(url)  # [安全别名] tz 92285 / yt abc 自动拼装
     url = await resolve_short_url(url)  # 短链前置跟随 302 取真实长链
     result = await robust_video_crawl(url)
+    if isinstance(result, dict) and result.get("success") is False:
+        err = result.get("error") or result.get("last_error") or "视频爬取失败"
+        raise AUPError(
+            "CRAWL_VIDEO_FAILED",
+            "视频爬取失败：%s" % str(err)[:500],
+            detail={"url": url[:500], "last_error": str(result.get("last_error") or "")[:500]},
+            suggestion="请确认 URL 可达且页面含视频资源",
+        )
     return json.dumps(result, ensure_ascii=False)
 
 

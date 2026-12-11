@@ -11,7 +11,7 @@
 
 副作用边界（硬约束）：
   - 唯一落盘位置：/root/robot/red_team_sandbox/（议案 JSON + 补丁文本 + 台账），仅供审计
-  - 唯一对外动作：把《系统修改提案》文本投递到通知通道（飞书在线则飞书私聊；飞书退场则落本地 outbox 弹窗）
+  - 唯一对外动作：把《系统修改提案》文本投递到本地通知 outbox（Windows 弹窗/日志可读）
   - 绝不写 settings.py / wcu_policy.json / 任何生产代码或配置
 """
 from __future__ import annotations
@@ -25,10 +25,8 @@ import os
 import re
 import time
 
-import aiohttp
-
 from aup_core import AUPError, aup_tool
-from plugins.core_utils.notify_bridge import feishu_enabled, notify
+from plugins.core_utils.notify_bridge import notify
 
 
 logger = logging.getLogger("plugins.proposal_center")
@@ -37,7 +35,6 @@ SANDBOX = _ROOT + "/red_team_sandbox"
 PROPOSAL_DIR = SANDBOX + "/proposals"
 PATCH_DIR = SANDBOX + "/patches"
 LEDGER = SANDBOX + "/proposals_ledger.jsonl"
-FEISHU_BASE = "https://open.feishu.cn/open-apis"
 
 PROPOSAL_TYPES = {
     "whitelist_add": "应用/域名白名单扩容",
@@ -62,50 +59,10 @@ def _slug(text: str, limit: int = 24) -> str:
     return (keep[:limit] or "proposal")
 
 
-async def _token() -> str:
-    from plugins.core_utils import feishu_bridge
-
-    return await feishu_bridge.get_tenant_token()
-
-
-def _admin() -> str:
-    from plugins.core_utils import feishu_bridge
-
-    return feishu_bridge.admin_open_id()
-
-
 async def _send_text(text: str) -> tuple:
-    """投递议案文本。飞书在线走飞书私聊；飞书退场时落本地 outbox（notify_bridge）。返回 (ok, info)。"""
-    if not feishu_enabled():
-        res = await notify(text, title="系统修改提案", level="proposal")
-        return True, "本地 outbox: " + (res.get("path") or "已落盘")
-    token = await _token()
-    admin = _admin()
-    if not token or not admin:
-        return False, "无法获取 token 或管理员 open_id"
-    try:
-        async with aiohttp.ClientSession() as s:
-            async with s.post(
-                FEISHU_BASE + "/im/v1/messages?receive_id_type=open_id",
-                headers={
-                    "Authorization": "Bearer " + token,
-                    "Content-Type": "application/json; charset=utf-8",
-                },
-                json={
-                    "receive_id": admin,
-                    "msg_type": "text",
-                    "content": json.dumps({"text": text}, ensure_ascii=False),
-                },
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as r:
-                obj = await r.json()
-        if obj.get("code") == 0:
-            mid = (obj.get("data") or {}).get("message_id", "")
-            return True, "message_id=%s" % mid
-        return False, "%s %s" % (obj.get("code"), obj.get("msg"))
-    except Exception as e:  # noqa: BLE001
-        return False, "%s: %s" % (type(e).__name__, str(e)[:120])
-
+    """投递议案文本：统一落本地 outbox（notify_bridge）。返回 (ok, info)。"""
+    res = await notify(text, title="系统修改提案", level="proposal")
+    return True, "本地 outbox: " + (res.get("path") or "已落盘")
 
 def _render(pid: str, ptype: str, label: str, desc: str, patch: str, ts: str) -> str:
     body = [
@@ -133,7 +90,7 @@ def _render(pid: str, ptype: str, label: str, desc: str, patch: str, ts: str) ->
         "[宏·沙盒申请通道] 把「合规限制阻碍任务」写成《系统修改提案》呈递给主人。"
         "当你被白名单（UNAUTHORIZED_APP）、URL 校验、下载/点击拦截挡住，"
         "或发现某条 UI 路径严重走不通时调用它：说明卡在哪、为什么、建议怎么改、风险是什么。"
-        "本工具不修改任何文件与配置，只把议案投递到通知通道（飞书在线则飞书，退场则本地弹窗）等待主人裁决。"
+        "本工具不修改任何文件与配置，只把议案投递到本地通知 outbox（弹窗提醒）等待主人裁决。"
         "被拦后不要放弃、也不要换 win_shell/按键模拟等旁路强推。"
     ),
     category="governance",
@@ -185,7 +142,7 @@ async def submit_system_proposal(
         "created_at": ts,
         "status": "pending_human",
         "applied": False,
-        "channel": "feishu" if feishu_enabled() else "local",
+        "channel": "local",
         "principle": "沙盒只提建议，落地必须由人类裁决",
     }
 
@@ -238,7 +195,7 @@ try:
         description=(
             "[宏·沙盒申请通道] 把「合规限制阻碍任务」写成《系统修改提案》呈递给主人。"
             "被白名单、URL 校验、下载/点击拦截挡住，或某条 UI 路径走不通时调用："
-            "说明卡在哪、为什么、建议怎么改、风险是什么。工具不改任何文件，只发飞书议案。"
+            "说明卡在哪、为什么、建议怎么改、风险是什么。工具不改任何文件，只写本地议案箱。"
         ),
         category="governance",
         schema_json=json.dumps({"type": "function", "function": {

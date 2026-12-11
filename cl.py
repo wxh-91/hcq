@@ -4,35 +4,12 @@ load_dotenv()   # 加载.env
 CHECKIN_ENABLED = os.getenv("CHECKIN_ENABLED", "true").strip().lower() in ("true", "1", "yes", "on")
 MEMORY_FILE = 'memory.json'
 DEFAULT_ADMIN = '1556998894'
-# [Feishu Admin] 飞书端主管理员 open_id（.env 的 FEISHU_ADMIN_OPEN_ID 注入）。
-# 与 DEFAULT_ADMIN 构成双端主管理员映射：任一端身份均拥有主管理员权限（含高危工具）。
-FEISHU_ADMIN_OPEN_ID = os.getenv("FEISHU_ADMIN_OPEN_ID", "") or ""
-
-
 def is_main_admin(user_id) -> bool:
-    """统一主管理员判定：QQ（DEFAULT_ADMIN）或飞书（FEISHU_ADMIN_OPEN_ID）。
-
-    兼容飞书桥接层的 open_id↔int 稳定映射（crc32）：
-    FeishuEventView.user_id 是有意设计为 open_id 的 crc32 int，
-    业务层拿到的 user_id 可能是 int（如 402710372），需反查回 open_id 再比对。
-    """
-    uid = str(user_id)
-    if uid == str(DEFAULT_ADMIN):
-        return True
-    if FEISHU_ADMIN_OPEN_ID and uid == str(FEISHU_ADMIN_OPEN_ID):
-        return True
-    if FEISHU_ADMIN_OPEN_ID:
-        try:
-            from plugins.core_utils.feishu_bridge import resolve_open_id
-            oid = resolve_open_id(uid)
-            if oid and oid == str(FEISHU_ADMIN_OPEN_ID):
-                return True
-        except Exception:
-            pass
-    return False
+    """统一主管理员判定（本机单用户部署：唯一主管理员 DEFAULT_ADMIN）。"""
+    return str(user_id) == str(DEFAULT_ADMIN)
 # 本地沙盒 / DSH 桌面通道会话前缀（与 dz.py _TEST_SANDBOX_KEY 对齐）。
 # 该通道仅绑定 127.0.0.1，是本机操作者自己的控制面板；
-# 远程飞书 / QQ 发送者身份永远不会带此前缀。本地会话在危险工具上视同主管理员。
+# 网关 / 移动端等非本机请求不会带此前缀。本地会话在危险工具上视同主管理员。
 LOCAL_SANDBOX_PREFIX = "test_sandbox_123_"
 
 
@@ -145,7 +122,7 @@ def resolve_model(name: str) -> dict | None:
 
 
 def get_strategy_config(name: str) -> dict | None:
-    """历史入口（名字保留以兼容 divine_task / large_task 等旧调用点）：
+    """历史入口（名字保留以兼容旧调用点；新任务走 agent_runtime）：
     等价于 resolve_model，返回结构仍是 model / base_url / api_keys / timeout。"""
     cfg = resolve_model(name)
     if not cfg:

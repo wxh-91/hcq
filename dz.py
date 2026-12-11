@@ -1,10 +1,6 @@
-# ===== [绝对红线 · 永久生效] =====
-# 1. 严禁私自启动 QQ 通道：本程序是唯一允许的启动入口（python3 dz.py）。
-#    禁止执行任何 Napcat/QQ 协议端启动（NapCatWinBootMain.exe / launcher*.bat /
-#    inject_napcat.ps1 / KillQQ.bat / node napcat.mjs），违反将触发腾讯风控。
-# 2. 禁止接触登录凭证：不读取/复制/触发 Napcat 或 QQNT 的登录缓存、token、二维码。
-# 3. Napcat 注入已撤销（QQNT loadNapCat.js 已删）；WS 3000 已禁用（onebot11.json enable=False）。
-# 4. 对 ws://172.19.192.1:3000 的重连失败是正常噪音（Napcat 离线），不得因此启动 Napcat。
+# ===== [通道边界 · 永久生效] =====
+# 本进程只提供 8082 本地 HTTP 接口，不接入任何聊天通道。
+# 唯一入口是 8082 HTTP（/api/*）；不要重新引入任何 IM 适配器或协议端。
 # ====================================
 import logging
 logger = logging.getLogger(__name__)
@@ -13,6 +9,7 @@ bootstrap()
 import os
 import gc
 import hmac
+import json
 import aiohttp
 import asyncio
 import time
@@ -24,88 +21,27 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import nonebot
-from nonebot.adapters.feishu import Adapter, Bot, MessageEvent, Message, MessageSegment
-from nonebot.adapters.onebot.v11 import Adapter as OneBotV11Adapter, MessageEvent as OneBotMessageEvent
-from nonebot import on_message, on_regex
+
 
 nonebot.init()
 driver = nonebot.get_driver()
-# [R11 飞书退场] FEISHU_ENABLED=0 时不注册飞书 adapter：进程不建飞书长连接、不发心跳、不常驻。
-# 其余能力（FastAPI 后端 8082、调度器、工具链、巡检）完全不依赖 adapter，照常运行。
-if os.getenv("FEISHU_ENABLED", "1").strip().lower() not in ("0", "false", "off", "no", "disabled", ""):
-    driver.register_adapter(Adapter)
-    logger.info("[dz] Feishu adapter 已注册（FEISHU_ENABLED=1）")
-else:
-    logger.info("[dz] 飞书通道已关闭（FEISHU_ENABLED=0）：未注册适配器，无 WS 长连接/心跳")
-# [OneBot 通道] 条件注册：仅当 ONEBOT_WS_URLS 非空才注册（QQ 未启用时避免空转重连噪音）
-_ob_urls = os.getenv("ONEBOT_WS_URLS", "").strip()
-if _ob_urls:
-    driver.register_adapter(OneBotV11Adapter)
-    logger.info("[dz] OneBot V11 adapter 已注册: %s", _ob_urls)
-else:
-    logger.info("[dz] ONEBOT_WS_URLS 未配置，跳过 OneBot adapter（QQ 通道关闭，无重连噪音）")
+# [2026-11-28 聊天通道已移除] 本进程只提供 8082 HTTP 接口（/api/*）与调度器，
+# 不再注册任何第三方聊天适配器；交付统一走本地 delivery 插件。
 
 
-def _preprocess_alias(text: str) -> str:
-    """[安全别名] 物理前置解析（不经 AI）：'tz 92285' / 'tz#92285' → 完整 URL。
-    命中即替换；完整 URL / 其他消息原样返回。别名解析绝不交给大模型。"""
-    s = (text or "").strip()
-    if not s or s.startswith(("http://", "https://")):
-        return text
-    try:
-        import json as _json
-        _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins", "crawler", "site_map.json")
-        with open(_p, encoding="utf-8") as _f:
-            _map = _json.load(_f)
-    except Exception:
-        _map = {}
-    for _k, _base in _map.items():
-        for _sep in (" ", "#"):
-            _prefix = _k + _sep
-            if s.startswith(_prefix):
-                _tail = s[len(_prefix):].strip()
-                if _tail:
-                    _resolved = _base + _tail.split()[0]
-                    logger.info("[安全别名] 前置解析: '%s' -> %s", s, _resolved)
-                    return _resolved
-    return text
 
-# [通道适配] 修复 nonebot-adapter-feishu 2.7.2 事件解析 bug：
-# sender.sender_id.user_id 为 null 时模型解析失败会回退 Event 基类，导致 on_message 全部失配。
-try:
-    import nonebot.adapters.feishu.adapter as _feishu_adapter
-    _orig_json_to_event = _feishu_adapter.Adapter.json_to_event
-
-    @classmethod
-    def _patched_json_to_event(cls, json_data):
-        try:
-            sid = json_data.get("event", {}).get("sender", {}).get("sender_id", {})
-            if sid.get("user_id") is None:
-                sid["user_id"] = ""
-        except Exception:
-            pass
-        return _orig_json_to_event(json_data)
-
-    _feishu_adapter.Adapter.json_to_event = _patched_json_to_event
-    _feishu_adapter.Adapter.json_to_event.__doc__ = _orig_json_to_event.__doc__
-except Exception:
-    pass
-
+# [安全别名] 唯一实现在 alias_utils（本文件不再保留第二份）
+from alias_utils import preprocess_alias as _preprocess_alias
 
 from nonebot import require
 require("nonebot_plugin_apscheduler")
 
 # nonebot.load_plugin("nonebot_plugin_multi_source_daily")
-nonebot.load_plugin("nonebot_plugin_resolver2")
-nonebot.load_plugin("nonebot_plugin_souti")
-#nonebot.load_plugin("nonebot_plugin_exhibitionism")
 
 from import_center import get_service
 from memory import Memory
 from admin import handle_admin_command, FAST_COMMANDS
 from ai import ask_ai, refresh_image_context, set_ocr_context, get_conv_key, sanitize_output
-from ocr import OCRResult, recognize_image_url
-from plugins.core_utils.checkin import has_checked_in_today, execute_checkin, save_state, get_today
 from cl import DEFAULT_ADMIN
 import pi_integration   # 用于模式切换和关闭
 
@@ -118,7 +54,7 @@ _user_message_locks: dict[str, asyncio.Lock] = {}
 async def on_startup():
     """启动时不初始化Pi后端，由切换指令按需触发"""
     logger.info("[dz] 启动完成，当前后端模式: %s", pi_integration.get_mode())
-    # [防御中枢] 启动后台探针（脱离 QQ 消息驱动，每 30s 轻量扫描；默认 DRY-RUN）
+    # [防御中枢] 启动后台探针（进程内自启动，每 30s 轻量扫描；默认 DRY-RUN）
     try:
         from defense_center.watchdog import default_watchdog
         wd = default_watchdog()
@@ -133,82 +69,9 @@ async def on_startup():
     except Exception as e:
         logger.error(f"[dz] 清理情景记忆失败: {e}", exc_info=True)
 
-@driver.on_bot_connect
-async def on_bot_connect(bot: Bot):
-    """Bot 连接成功后检查签到（每日仅一次）"""
-    from cl import CHECKIN_ENABLED
-    from plugins.core_utils.feishu_bridge import FeishuBotView, admin_open_id
-    view_bot = FeishuBotView(bot)
-    # [防御中枢] Bot 连接成功：注入真实报警通道（中危警告/高危紧急求救推送管理员，飞书 send_message）
-    try:
-        from defense_center.enforcer import qq_notifier
-        qq_notifier.attach(
-            lambda text: view_bot.send_private_msg(user_id=DEFAULT_ADMIN, message=text),
-            0,
-        )
-        logger.info("[defense] 报警通道已注入（收件人 FEISHU_ADMIN_OPEN_ID=%s）", admin_open_id())
-    except Exception as e:
-        logger.error("[defense] 报警通道注入失败: %s", e, exc_info=True)
-    # [R11 飞书退场] 工具级心跳改走 notify_bridge：飞书在线顺带发，离线必落本地 outbox
-    try:
-        from admin import set_heartbeat_callback
-        from plugins.core_utils.notify_bridge import notify
-
-        async def _heartbeat_sender(text: str):
-            try:
-                await notify(text, title="工具心跳", level="heartbeat")
-                logger.info("[心跳] 已投递: %s", text[:60])
-            except Exception as _hb_err:
-                logger.error("[心跳] 投递失败: %s", _hb_err)
-
-        set_heartbeat_callback(_heartbeat_sender)
-        logger.info("[心跳] 工具级心跳回调已注册（>60s 自动落本地/飞书）")
-    except Exception as e:
-        logger.error("[心跳] 回调注册失败: %s", e, exc_info=True)
-    if not CHECKIN_ENABLED:
-        logger.info("[签到] 签到功能已停用，跳过")
-        return
-    if has_checked_in_today():
-        logger.info("[签到] 今日已签到，跳过")
-        return
-
-    logger.info("[签到] 今日首次启动，执行签到...")
-    result = await execute_checkin()
-
-    try:
-        admin_id = int(DEFAULT_ADMIN)
-    except (ValueError, TypeError):
-        logger.error("[签到] 无法解析管理员ID，跳过通知")
-        return
-
-    if result.get("success"):
-        save_state({
-            "last_checkin_date": get_today(),
-            "last_checkin_time": result.get("time", ""),
-            "award": result.get("award", 0),
-            "total": result.get("total", 0),
-            "quota": result.get("quota", 0),
-            "success": True,
-        })
-        msg = (
-            f"{get_today()} {result.get('time', '')}\n"
-            f"签到成功，获得额度：{result.get('award', 0)}\n"
-            f"累计签到：{result.get('total', 0)} 天\n"
-            f"累计总额度：{result.get('quota', 0)}"
-        )
-        logger.info(f"[签到] 成功，获得 {result.get('award', 0)} 额度")
-    else:
-        msg = f"签到失败：{result.get('error', '未知错误')}"
-        logger.error(f"[签到] 失败：{result.get('error')}")
-
-    try:
-        await view_bot.send_private_msg(user_id=admin_id, message=msg)
-    except Exception as e:
-        logger.error(f"[签到] 通知发送失败: {e}")
-
 @driver.on_startup
 async def _r11_startup_fallbacks():
-    """[R11 飞书退场] 启动即绑定的兜底通道：不依赖飞书连接，关掉飞书照样工作。"""
+    """[R11 本地 outbox] 启动即绑定的兜底通道：不依赖聊天通道，本地落盘照常工作。"""
     try:
         from admin import set_heartbeat_callback
         from plugins.core_utils.notify_bridge import notify
@@ -217,20 +80,9 @@ async def _r11_startup_fallbacks():
             await notify(text, title="工具心跳", level="heartbeat")
 
         set_heartbeat_callback(_hb)
-        logger.info("[R11] 心跳回调已注册（不依赖飞书连接）")
+        logger.info("[R11] 心跳回调已注册（不依赖聊天通道）")
     except Exception as e:
         logger.error("[R11] 心跳回调注册失败: %s", e, exc_info=True)
-    try:
-        from defense_center.enforcer import qq_notifier
-
-        async def _defense(text: str):
-            await notify(text, title="防御报警", level="alert")
-
-        qq_notifier.attach(_defense, 0)
-        logger.info("[R11] 防御报警通道已绑定 notify_bridge（不依赖飞书连接）")
-    except Exception as e:
-        logger.error("[R11] 防御报警绑定失败: %s", e, exc_info=True)
-
 
 @driver.on_shutdown
 async def on_shutdown():
@@ -242,465 +94,9 @@ async def on_shutdown():
         logger.error("[dz] 关闭Pi后端时出错: %s", e, exc_info=True)
 
 
-# ==================== 网页截图（无改动） ====================
-url_matcher = on_regex(r"^https?://", priority=1, block=True)
-
-@url_matcher.handle()
-async def handle_url(bot, event):
-    url = event.get_plaintext().strip()
-    if "b23.tv" in url or "bilibili.com" in url:
-        await url_matcher.skip()
-        return
-    try:
-        from nonebot_plugin_htmlrender import get_new_page
-        async with get_new_page() as page:
-            await page.goto(url, timeout=30000)
-            img = await page.screenshot(full_page=True)
-            if isinstance(event, OneBotMessageEvent):
-                from nonebot.adapters.onebot.v11 import MessageSegment as OneBotMsgSeg
-                await bot.send(event, OneBotMsgSeg.image(img))
-            else:
-                from plugins.core_utils.feishu_bridge import FeishuEventView, FeishuBotView
-                view_bot = FeishuBotView(bot)
-                view_event = FeishuEventView(event, bot)
-                await view_bot.send(view_event, MessageSegment.image(img))
-    except Exception as exc:
-        if isinstance(event, OneBotMessageEvent):
-            await bot.send(event, Message(f"截图失败: {exc}"))
-        else:
-            from plugins.core_utils.feishu_bridge import FeishuEventView, FeishuBotView
-            view_bot = FeishuBotView(bot)
-            view_event = FeishuEventView(event, bot)
-            await view_bot.send(view_event, Message(f"截图失败: {exc}"))
-
-# ==================== 分段回复====================
-async def send_segmented_reply(bot, event, reply: str):
-    # [Output Sanitization] 通道出口硬拦截：任何发给 QQ/飞书的内容再过一次物理清洗层
-    reply = sanitize_output(reply)
-    if not reply:
-        reply = "（无内容）"
-    MAX_LEN = 2000
-    if len(reply) <= MAX_LEN:
-        await bot.send(event, Message(reply))
-        return
-
-    import re
-    code_pattern = re.compile(r'(```[\s\S]*?```)', re.MULTILINE)
-    last_end = 0
-    segments = []
-    for match in code_pattern.finditer(reply):
-        start, end = match.span()
-        if start > last_end:
-            segments.append(('text', reply[last_end:start]))
-        segments.append(('code', match.group()))
-        last_end = end
-    if last_end < len(reply):
-        segments.append(('text', reply[last_end:]))
-
-    final_parts = []
-    current = ""
-    for seg_type, seg_text in segments:
-        if seg_type == 'code':
-            if len(current) + len(seg_text) <= MAX_LEN:
-                current += seg_text
-            else:
-                if current:
-                    final_parts.append(current.strip())
-                current = seg_text
-        else:
-            lines = seg_text.splitlines(keepends=True)
-            for line in lines:
-                if len(current) + len(line) <= MAX_LEN:
-                    current += line
-                else:
-                    if current:
-                        final_parts.append(current.strip())
-                    current = line
-    if current:
-        final_parts.append(current.strip())
-
-    for i, part in enumerate(final_parts[:5]):
-        if part:
-            await bot.send(event, Message(part.strip()))
-            await asyncio.sleep(0.3)
-    if len(final_parts) > 5:
-        remaining = "".join(final_parts[5:])
-        if remaining.strip():
-            await bot.send(event, Message(remaining.strip()))
-
-# ==================== OCR辅助 ====================
-def _ocr_failure_message(results: list[OCRResult]) -> str:
-    failures = [result.error for result in results if result.error]
-    if not failures:
-        return "OCR识别失败：未能提取图片文字，请重新发送清晰图片或直接补充文字。"
-    unique_failures = list(dict.fromkeys(failures))
-    reason = "；".join(unique_failures[:3])
-    if len(unique_failures) > 3:
-        reason += "；其他图片处理失败"
-    return f"OCR识别失败：{reason}。请重新发送清晰图片或直接补充文字。"
-
-# [QQ拟人] 群聊潜行参数（Behavioral Camouflage v2）
-# 冷却期：同一群 60 秒内最多回复一次（被明确 @ 时豁免）
-QQ_GROUP_COOLDOWN = 60.0
-# 未 @ 时的回复概率（30%，模拟真人偶尔看到消息才回）
-QQ_GROUP_REPLY_PROB = 0.3
-# 群冷却时间戳表：group_id -> 最近一次回复的 time.time()
-_qq_group_cooldown: dict[str, float] = {}
-
-
-def _get_user_message_lock(user_id: str) -> asyncio.Lock:
-    return _user_message_locks.setdefault(user_id, asyncio.Lock())
-
-async def handle_image_segments(bot: Bot, event: MessageEvent, key: str) -> tuple[bool, bool]:
-    image_urls = [
-        segment.data.get("url")
-        for segment in event.message
-        if segment.type == "image"
-    ]
-    if not image_urls:
-        return False, False
-
-    refresh_image_context(key)
-    raw_results = await asyncio.gather(
-        *(recognize_image_url(image_url) for image_url in image_urls),
-        return_exceptions=True,
-    )
-    results = []
-    for result in raw_results:
-        if isinstance(result, asyncio.CancelledError):
-            raise result
-        if isinstance(result, Exception):
-            results.append(OCRResult(error="图片处理异常，请重试"))
-        else:
-            results.append(result)
-
-    recognized_text = [result.text for result in results if result.succeeded]
-    if recognized_text:
-        logger.debug("OCR 识别到文字: %s...", recognized_text[0][:50])
-        set_ocr_context(key, "\n\n".join(recognized_text))
-
-    failures = [result for result in results if not result.succeeded]
-    if failures:
-        await bot.send(event, Message(_ocr_failure_message(failures)))
-
-    return True, bool(recognized_text)
-
-# ==================== 核心消息处理器 ====================
-msg_handler = on_message(priority=99, block=False)
-
-@msg_handler.handle()
-async def handle_msg(bot, event):
-    # QQ(onebot/Napcat) 通道：业务代码原生兼容 onebot 事件接口，直接透传
-    if isinstance(event, OneBotMessageEvent):
-        import logging as _dbg_logging
-        _dbg_logging.getLogger("__main__").info(
-            "[DBG] QQ事件进入 handle_msg: user_id=%r self_id=%r msg_type=%r text=%r",
-            getattr(event, "user_id", None), getattr(bot, "self_id", None),
-            getattr(event, "message_type", None), str(event.get_plaintext())[:50],
-        )
-        await _handle_msg_inner(bot, event)
-        return
-    # 飞书通道：包装成 onebot 风格视图（现状不变）
-    from plugins.core_utils.feishu_bridge import FeishuEventView, FeishuBotView
-    view_event = await FeishuEventView.build(event, bot)
-    view_bot = FeishuBotView(bot)
-    await _handle_msg_inner(view_bot, view_event)
-
-async def _handle_msg_inner(bot, event):
-    if event.user_id == bot.self_id:
-        return
-    async with _get_user_message_lock(str(event.user_id)):
-        await _handle_msg_locked(bot, event)
-
-async def _handle_msg_locked(bot: Bot, event: MessageEvent):
-    import logging as _dbg_logging2
-    plain_text = event.get_plaintext().strip()
-    plain_text = _preprocess_alias(plain_text)  # [安全别名] 物理前置：命中则替换为完整 URL
-    _dbg_logging2.getLogger("__main__").info(
-        "[DBG] _handle_msg_locked: user_id=%s plain=%s chat_type=%s",
-        str(getattr(event, "user_id", "")), plain_text[:50],
-        "private" if event.message_type == "private" else "group",
-    )
-
-    chat_type = "private" if event.message_type == "private" else "group"
-    group_id = str(event.group_id) if chat_type == "group" else ""
-    key = get_conv_key(str(event.user_id), chat_type, group_id)
-
-    # ---------- [QQ拟人] 夜间休眠：非活跃时段静默丢弃 QQ 消息 ----------
-    if isinstance(event, OneBotMessageEvent) and get_config("QQ_SLEEP_ENABLE", True):
-        _now_h = datetime.now().hour
-        _active = get_config("QQ_ACTIVE_HOURS", (8, 23))
-        if _active and not (_active[0] <= _now_h < _active[1]):
-            logger.info("[QQ拟人] 当前 %s 时不在活跃时段 %s，静默丢弃 QQ 消息", _now_h, _active)
-            return
-
-    # ---------- [QQ拟人] 群聊潜行：冷却 + 概率（被明确 @ 时 100% 触发） ----------
-    if chat_type == "group" and isinstance(event, OneBotMessageEvent):
-        is_at_me = bool(getattr(event, "to_me", False))
-        if not is_at_me:
-            _now = time.time()
-            _last = _qq_group_cooldown.get(group_id, 0.0)
-            if _now - _last < QQ_GROUP_COOLDOWN:
-                logger.info("[QQ拟人] 群 %s 冷却期内（%.0fs），静默", group_id, QQ_GROUP_COOLDOWN)
-                return
-            if random.random() >= QQ_GROUP_REPLY_PROB:
-                logger.info("[QQ拟人] 群 %s 概率未命中（%.0f%%），静默", group_id, QQ_GROUP_REPLY_PROB * 100)
-                return
-        _qq_group_cooldown[group_id] = time.time()
-        logger.debug("[QQ拟人] 群 %s 通过潜行检查（@=%s），继续处理", group_id, is_at_me)
-
-    # ---------- 群聊特殊处理 ----------
-    if chat_type == "group":
-        if not memory.get("group_chat_enabled", False):
-            return
-        if not memory.is_admin(str(event.user_id)):
-            await bot.send(event, Message("群聊功能未开启或无权限"))
-            return
-
-    # ---------- 文件处理（无改动） ----------
-    for seg in event.message:
-        if seg.type == "file":
-            file_info = seg.data
-            downloadable = {
-                "file_name": file_info.get("file", "unknown"),
-                "file_size": int(file_info.get("file_size", 0)),
-                "file_id": file_info.get("file_id"),
-                "file_url": None,
-            }
-            result = await handle_downloadable(downloadable, plain_text, event, bot, chat_type, group_id)
-            if result:
-                return
-            return
-
-    # ---------- 图片处理（无改动） ----------
-    has_images, has_ocr_text = await handle_image_segments(bot, event, key)
-    if has_images and not has_ocr_text and not plain_text:
-        return
-    if has_images and not has_ocr_text and plain_text:
-        refresh_image_context(key)
-        logger.debug("OCR失败，但用户有文字输入，继续处理文字: %s...", plain_text[:30])
-
-    # ---------- 提取正文 ----------
-    user_input = plain_text
-    if user_input:
-        memory.set("last_talk", user_input.lower())
-
-    # ---------- 群聊前缀处理 ----------
-    if chat_type == "group":
-        if not (user_input.startswith("！") or user_input.startswith("!")):
-            return
-        if user_input.startswith("！"):
-            user_input = user_input[1:].strip()
-        else:
-            user_input = user_input[1:].strip()
-        if not user_input:
-            return
-
-    # ---------- 切换指令检测（私聊和群聊通用） ----------
-    # 私聊：以@开头，群聊：已经去掉前缀，直接比较
-    # 定义切换指令为 "切换到API" 或 "切换到pi"（不区分大小写）
-    switch_cmd = user_input.lower()
-    if switch_cmd in ("切换到api", "切换到pi"):
-        target_mode = "api" if "api" in switch_cmd else "pi"
-        try:
-            await pi_integration.set_mode(target_mode)
-            reply = f"后端模式已切换为: {target_mode.upper()}"
-        except Exception as e:
-            reply = f"切换失败: {str(e)}"
-        await send_segmented_reply(bot, event, reply)
-        return
-
-    # ---------- 私聊逻辑 ----------
-    if chat_type == "private":
-
-        # [divine] 神授模式：暂停态恢复拦截（最高优先级）
-        from plugins.tasks.divine_task import (
-            is_pending as divine_is_pending,
-            clear_pending as divine_clear_pending,
-            resume_divine_task,
-            run_divine_task,
-        )
-
-        async def _divine_notify(msg: str):
-            try:
-                await bot.send_private_msg(user_id=int(event.user_id), message=msg)
-            except Exception as e:
-                logger.error(f"[divine] 通知发送失败: {e}")
-
-        # 暂停态恢复：用户回复非"君权神授"开头时，走恢复流程
-        if divine_is_pending(str(event.user_id)) and not user_input.startswith("君权神授"):
-            asyncio.create_task(
-                resume_divine_task(str(event.user_id), user_input, _divine_notify)
-            )
-            return
-
-        # 神授新任务：以"君权神授"开头
-        if user_input.startswith("君权神授"):
-            if divine_is_pending(str(event.user_id)):
-                divine_clear_pending(str(event.user_id))
-            asyncio.create_task(
-                run_divine_task(user_input, str(event.user_id), _divine_notify)
-            )
-            return
-
-        # [large-task] 大型任务拦截（#大型 开头，仅在私聊触发）
-        if user_input.startswith("#大型"):
-            from plugins.tasks.large_task import run_large_task
-
-            async def _notify(msg: str):
-                try:
-                    await bot.send_private_msg(user_id=int(event.user_id), message=msg)
-                except Exception as e:
-                    logger.error(f"[large-task] 通知发送失败: {e}")
-
-            asyncio.create_task(
-                run_large_task(
-                    user_input=user_input,
-                    user_id=str(event.user_id),
-                    notify=_notify,
-                )
-            )
-            return
-
-        # === 优先级最高：模式切换指令（@切换到api / @切换到pi） ===
-            # 没有 pending 时继续正常流程（避免误伤普通对话）
-        if user_input.startswith("@") and user_input[1:].strip().startswith("切换到"):
-            # 提取目标模式
-            raw = user_input[1:].strip()
-            if "api" in raw.lower():
-                target_mode = "api"
-            elif "pi" in raw.lower():
-                target_mode = "pi"
-            else:
-                # 不支持的切换目标，直接走 AI
-                pass
-            try:
-                await pi_integration.set_mode(target_mode)
-                reply = f"后端模式已切换为: {target_mode.upper()}"
-            except Exception as e:
-                reply = f"切换失败: {str(e)}"
-            await send_segmented_reply(bot, event, reply)
-            return
-
-        # ---------- 多任务（全角星号分隔） ----------
-        if "＊" in user_input:
-            from plugins.tasks.task_queue import TaskQueue
-            await send_segmented_reply(bot, event, "收到，任务已加入队列")
-            asyncio.create_task(
-                TaskQueue().submit(user_input, str(event.user_id), chat_type, group_id)
-            )
-            return
-
-        # ---------- 转MP3 硬指令 ----------
-        if user_input == "转MP3" or user_input.startswith("转MP3"):
-            from plugins.core_utils.media import convert_latest_mp4_to_mp3
-            await send_segmented_reply(bot, event, "收到，正在转码...")
-            result = await convert_latest_mp4_to_mp3()
-            await send_segmented_reply(bot, event, result)
-            return
-
-        # 其他 @ 开头的硬指令（FAST_COMMANDS）
-        if user_input.startswith("@"):
-            cmd = user_input[1:].strip()
-            if cmd in FAST_COMMANDS:
-                func = FAST_COMMANDS[cmd]
-                if asyncio.iscoroutinefunction(func):
-                    result = await func()
-                else:
-                    result = func()
-                await send_segmented_reply(bot, event, result if isinstance(result, str) else str(result))
-                return
-            else:
-                # 未知的 @ 指令，去掉 @ 后当作普通消息
-                user_input = cmd
-
-        # 普通消息走 AI（ask_ai 内部根据当前模式选择后端）
-        reply = await ask_ai(str(event.user_id), user_input, chat_type, group_id)
-        await send_segmented_reply(bot, event, reply)
-        return
-    # ---------- 群聊逻辑 ----------
-    if chat_type == "group":
-        # 管理员命令（工具调用）
-        admin_result = await handle_admin_command(user_input, str(event.user_id), force_tool_route=True)
-        if admin_result is not None:
-            await send_segmented_reply(bot, event, admin_result)
-            return
-
-        # 群聊对话（若开启）
-        if memory.get("group_chat_enabled", False):
-            reply = await ask_ai(str(event.user_id), user_input, chat_type, group_id)
-            await send_segmented_reply(bot, event, reply)
-            return
-        return
-
-    # ---------- 默认（理论上不会到这里） ----------
-    reply = await ask_ai(str(event.user_id), user_input, chat_type, group_id)
-    await send_segmented_reply(bot, event, reply)
-
-# ==================== 文件下载处理（无改动） ====================
-async def handle_downloadable(downloadable: dict, user_input: str, event, bot, chat_type: str, group_id: str):
-    file_name = downloadable.get("file_name", "未知文件")
-    file_id = downloadable.get("file_id")
-
-    if not file_id:
-        await bot.send(event, Message("无法获取文件ID"))
-        return True
-
-    try:
-        if chat_type == "group":
-            file_info = await bot.call_api("get_group_file_url", group_id=group_id, file_id=file_id)
-        else:
-            file_info = await bot.call_api("get_private_file_url", file_id=file_id)
-        logger.debug("get_private_file_url 返回: %s", file_info)
-        file_url = file_info.get("url")
-        if not file_url:
-            await bot.send(event, Message("未获取到下载链接"))
-            return True
-
-        async with aiohttp.ClientSession() as session:
-            async with session.get(file_url) as resp:
-                if resp.status != 200:
-                    await bot.send(event, Message(f"下载失败: HTTP {resp.status}"))
-                    return True
-                content_bytes = await resp.read()
-
-        try:
-            content = content_bytes.decode("utf-8", errors="replace")
-        except UnicodeDecodeError:
-            await bot.send(event, Message("文件不是纯文本格式（UTF-8 解码失败）"))
-            return True
-
-        if len(content) > 10000:
-            content = content[:10000] + "\n\n... (内容过长，已截断)"
-
-        if user_input:
-            prompt = f"用户上传了文件：{file_name}\n文件内容：\n```\n{content}\n```\n用户附加指令：{user_input}\n请根据文件内容回应用户。"
-        else:
-            prompt = f"用户上传了文件：{file_name}\n文件内容：\n```\n{content}\n```\n请先总结这个文件的核心功能，然后主动询问用户希望如何处理这个文件（比如修改、分析、执行等）。"
-        reply = await ask_ai(str(event.user_id), prompt, chat_type, group_id)
-        await send_segmented_reply(bot, event, reply)
-        return True
-
-    except aiohttp.ClientError as e:
-        logger.error("下载文件失败: %s", e, exc_info=True)
-        await bot.send(event, Message(f"下载文件失败: {str(e)}"))
-        return True
-    except UnicodeDecodeError as e:
-        logger.error("文件解码失败: %s", e, exc_info=True)
-        await bot.send(event, Message("文件不是纯文本格式（UTF-8 解码失败）"))
-        return True
-    except asyncio.TimeoutError as e:
-        logger.error("下载超时: %s", e, exc_info=True)
-        await bot.send(event, Message("下载超时，请稍后重试"))
-        return True
-    except Exception as e:
-        logger.error("处理文件异常: %s", e, exc_info=True)
-        await bot.send(event, Message(f"处理文件失败: {str(e)}"))
-        return True
-
 # ==================== [Sandbox] 本地测试沙盒通道（仅 127.0.0.1） ====================
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from plugins.core_utils.trust import set_request_context, clear_request_context
 from plugins.core_utils import file_delivery, async_outbox
 
@@ -799,6 +195,64 @@ from cl import DEFAULT_MODEL as _DEFAULT_MODEL, list_models as _list_models, res
 _MODEL_PREFIX_RE = _re.compile(r"^\s*【网关意图模式：([A-Z_]+)】\s*")
 
 
+
+# ==================== [图引擎 · 阶段 C 开关] ====================
+# 开关、地址、超时统一放在 config_center/settings.py 第 8 节，本文件只读不写死。
+# off    = 只用旧 ai.py（默认）
+# shadow = 旧链路照常返回，同一请求另投一份给引擎，只记日志
+# on     = 引擎回复作为返回值，失败自动回落旧链路
+_ENGINE_TASKS = set()
+
+
+def _engine_cfg(name, default):
+    # 环境变量 HCQ_ENGINE_MODE 只是临时试跑用，正式开关仍在控制台
+    import os as _os
+    env_key = "HCQ_" + name
+    if _os.environ.get(env_key):
+        return _os.environ[env_key]
+    try:
+        from config_center import settings as _engine_settings
+        return getattr(_engine_settings, name, default)
+    except Exception:
+        return default
+
+
+def _engine_base() -> str:
+    return str(_engine_cfg("ENGINE_SERVICE_URL", "http://127.0.0.1:8091")).rstrip("/")
+
+
+async def _engine_call(path: str, payload: dict, timeout: float) -> dict:
+    import aiohttp
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+        async with session.post(_engine_base() + path, json=payload) as resp:
+            return await resp.json()
+
+
+def _engine_payload(session_key, message, model_id, user_id, reply, elapsed) -> dict:
+    return {
+        "thread": session_key,
+        "session_id": session_key,
+        "user_id": user_id,
+        "message": message,
+        "model": model_id,
+        "old_reply": reply,
+        "old_elapsed": elapsed,
+    }
+
+
+async def _engine_shadow(payload: dict) -> None:
+    try:
+        await _engine_call("/shadow", payload, 10)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[engine] 影子投递失败: %s", exc)
+
+
+def _queue_engine_shadow(payload: dict) -> None:
+    task = asyncio.create_task(_engine_shadow(payload))
+    _ENGINE_TASKS.add(task)
+    task.add_done_callback(_ENGINE_TASKS.discard)
+
+
 async def _model_chat(request: Request):
     """POST /api/model_chat（旧名 /api/strategy_chat 同样可用）：模型原样直达。
 
@@ -872,6 +326,24 @@ async def _model_chat(request: Request):
         if pending and (not reply or _FILE_FAIL_PAT.search(reply)):
             reply = _FILE_READY_MSG
         reply = _attach_markers(reply, pending)
+        # [引擎接管点] 只看开关，不改旧链路逻辑
+        _mode = str(_engine_cfg("ENGINE_MODE", "off")).strip().lower()
+        if _mode in ("shadow", "on") and kind != "c-end-web":
+            _eng_payload = _engine_payload(session_key, message, model_id, user_id, reply,
+                                           round(time.time() - _started, 2))
+            if _mode == "on":
+                try:
+                    _eng = await _engine_call("/turn", _eng_payload,
+                                              float(_engine_cfg("ENGINE_REQUEST_TIMEOUT", 180)))
+                    if _eng.get("ok") and (_eng.get("reply") or "").strip():
+                        logger.info("[engine] on 接管 model=%s turn=%s", model_id, _eng.get("turn_id"))
+                        reply = _eng.get("reply")
+                    else:
+                        logger.warning("[engine] on 未拿到有效回复，回落旧链路: %s", _eng.get("error"))
+                except Exception as _eng_err:  # noqa: BLE001
+                    logger.warning("[engine] on 调用失败，回落旧链路: %s", _eng_err)
+            else:
+                _queue_engine_shadow(_eng_payload)
         _elapsed = round(time.time() - _started, 2)
         logger.info("[model] done model=%s elapsed=%ss chars=%d", model_id, _elapsed, len(reply))
         return JSONResponse({
@@ -951,15 +423,6 @@ async def _admin_command(request: Request):
         except Exception:
             pass
         try:
-            from plugins.core_utils import feishu_bridge as _fb
-            cleared["feishu_file_urls"] = len(_fb._file_url_cache)
-            _fb._file_url_cache.clear()
-            _fb._token_cache["token"] = None
-            _fb._token_cache["exp"] = 0.0
-            cleared["feishu_token"] = 1
-        except Exception:
-            pass
-        try:
             from plugins.core_utils import downloader as _dl
             for attr in ("_download_cache", "_media_cache"):
                 cache = getattr(_dl, attr, None)
@@ -989,6 +452,69 @@ async def _debug_state(request: Request):
                         "ts": int(time.time() * 1000)})
 
 
+# ==================== [Agent Runtime] 长任务状态与工作日志 ====================
+async def _agent_tasks(request: Request):
+    """GET /api/agent/tasks：最近任务摘要（工作台状态胶囊/下拉使用）。"""
+    try:
+        from agent_runtime import store
+        tasks = store.recent_tasks(limit=8)
+        return JSONResponse({"ok": True, "tasks": tasks, "ts": int(time.time() * 1000)})
+    except Exception as exc:
+        logger.error("[agent] tasks 接口失败: %s", exc, exc_info=True)
+        return JSONResponse({"ok": False, "error": str(exc)[:200]}, status_code=500)
+
+
+async def _agent_state(request: Request):
+    """GET /api/agent/state?task_id=：任务、子任务、事件全量快照。"""
+    try:
+        from agent_runtime import store
+        task_id = str(request.query_params.get("task_id") or "").strip()
+        if not task_id:
+            latest = store.latest_task(active_only=False)
+            task_id = str((latest or {}).get("task_id") or "")
+        if not task_id:
+            return JSONResponse({"ok": True, "task": None, "ts": int(time.time() * 1000)})
+        data = store.state(task_id)
+        if not data:
+            return JSONResponse({"ok": False, "error": "任务不存在"}, status_code=404)
+        return JSONResponse({"ok": True, "task": data, "ts": int(time.time() * 1000)})
+    except Exception as exc:
+        logger.error("[agent] state 接口失败: %s", exc, exc_info=True)
+        return JSONResponse({"ok": False, "error": str(exc)[:200]}, status_code=500)
+
+
+async def _agent_stream(request: Request):
+    """GET /api/agent/stream?task_id=：SSE 工作日志（先回放，再实时推送）。"""
+    try:
+        from agent_runtime import events as _agent_events
+        task_id = str(request.query_params.get("task_id") or "").strip() or None
+        q = _agent_events.bus.subscribe(task_id)
+
+        async def gen():
+            yield "event: hello\ndata: " + json.dumps({"ok": True, "task_id": task_id}, ensure_ascii=False) + "\n\n"
+            for item in _agent_events.bus.replay(task_id, limit=80):
+                yield "event: agent\ndata: " + json.dumps(item, ensure_ascii=False) + "\n\n"
+            last_beat = time.time()
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=1.0)
+                    yield "event: agent\ndata: " + json.dumps(item, ensure_ascii=False) + "\n\n"
+                except asyncio.TimeoutError:
+                    if time.time() - last_beat > 15:
+                        yield ": keepalive\n\n"
+                        last_beat = time.time()
+        return StreamingResponse(
+            gen(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+        )
+    except Exception as exc:
+        logger.error("[agent] stream 接口失败: %s", exc, exc_info=True)
+        return JSONResponse({"ok": False, "error": str(exc)[:200]}, status_code=500)
+
+
+
 # 挂载到同一个 FastAPI 实例（与 /api/test_chat 并列，运行期只追加路由）
 try:
     async def _pending_messages(request: Request):
@@ -1007,8 +533,12 @@ try:
     _sandbox_app.post("/api/model_chat")(_model_chat)
     _sandbox_app.post("/api/strategy_chat")(_model_chat)   # 旧路径保留，语义同样是“模型直达”
     _sandbox_app.get("/api/debug/state")(_debug_state)
+    _sandbox_app.get("/api/agent/tasks")(_agent_tasks)
+    _sandbox_app.get("/api/agent/state")(_agent_state)
+    _sandbox_app.get("/api/agent/stream")(_agent_stream)
     _sandbox_app.post("/api/admin_command")(_admin_command)
     logger.info("[model] 模型直达通道已挂载: POST http://127.0.0.1:8082/api/model_chat（+ 兼容 /api/strategy_chat）")
+    logger.info("[agent] 工作日志通道已挂载: GET /api/agent/tasks|state|stream")
 except Exception as e:
     logger.error("[model] 挂载失败: %s", e, exc_info=True)
 

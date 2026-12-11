@@ -1,5 +1,6 @@
 import asyncio
 import os
+import signal
 import tempfile
 import logging
 import re
@@ -20,6 +21,16 @@ def _fix_missing_newlines(script: str) -> str:
         if '\n' not in script and ';' in script:
             script = script.replace(';', '\n')
     return script
+
+
+def _kill_group(proc) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
 async def run_bash_script(script_content: str, timeout: int = 30) -> str:
@@ -52,7 +63,8 @@ async def run_bash_script(script_content: str, timeout: int = 30) -> str:
         proc = await asyncio.create_subprocess_shell(
             script_path,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
 
@@ -68,9 +80,9 @@ async def run_bash_script(script_content: str, timeout: int = 30) -> str:
 
     except asyncio.TimeoutError:
         try:
-            proc.kill()
-            await proc.wait()
-        except:
+            _kill_group(proc)
+            await asyncio.wait_for(proc.wait(), timeout=3)
+        except Exception:
             pass
         return f"错误：脚本执行超时（超过 {timeout} 秒）"
     except Exception as e:

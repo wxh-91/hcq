@@ -59,3 +59,24 @@ secrets/
 jm_tool/
 plugins/jm_tool/
 config_center/settings.py
+
+# === 归档与运行时产物（禁止入库，2026-11-28）===
+archive/
+browser_mcp_output/
+
+# === butler local state ===
+.trash/
+.snapshots/
+
+# === Stage 1 raw conversation log (contains raw user text) ===
+workspace/conversations/
+
+# === 运行时状态（禁止入库，2026-12-11）===
+.hcq_dev/
+workspace/tool_ledger.jsonl
+workspace/engine/*.jsonl
+workspace/engine/*.pid
+
+workspace/engine/checkpoints.db*
+workspace/android_bridge/pending.json
+workspace/android_bridge/shots/

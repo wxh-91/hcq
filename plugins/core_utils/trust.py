@@ -2,7 +2,7 @@
 """HCQ-Core 高危工具信任边界（P0）。
 
 信任判定优先级（仅作用于 DANGER_TOOLS）：
-  1. 主管理员（QQ DEFAULT_ADMIN / 飞书 open_id）→ 放行；
+  1. 主管理员（DEFAULT_ADMIN）→ 放行；
   2. 可信本地来源（回环 127.0.0.1/::1，或 .env 中 TRUSTED_LOCAL_HOSTS 显式列出的地址）→ 机主，放行；
   3. 其他非可信来源（局域网 / 外部 / 经端口代理转发的 vSwitch 网关地址）→ 必须携带与 MOBILE_API_KEY 一致的移动端专属 Key；
   4. 其余一律拒绝。

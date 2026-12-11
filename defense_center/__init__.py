@@ -28,7 +28,7 @@ from .enforcer import (
     ai_intervene,
     enforcer,
     manual_trigger,
-    qq_notifier,
+    alert_notifier,
 )
 
 __all__ = [
@@ -38,5 +38,5 @@ __all__ = [
     "describe_protocol", "get_rule", "match_line",
     "Watchdog", "default_watchdog", "scan_once",
     "Enforcer", "SecurityAction", "DefenseAudit",
-    "ai_intervene", "enforcer", "manual_trigger", "qq_notifier",
+    "ai_intervene", "enforcer", "manual_trigger", "alert_notifier",
 ]

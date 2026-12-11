@@ -46,7 +46,7 @@ PARSE_PROMPT_TEMPLATE = """你是项目备份清单解析器。下面是一份�
 5. 只输出 JSON 数组本身，不要任何额外文字、解释、markdown 代码块标记。
 
 示例输出：
-[{{"path": "dz.py", "type": "file", "desc": "QQ端主入口"}}, {{"path": "bot_utils", "type": "dir", "desc": "工具函数包"}}]
+[{{"path": "dz.py", "type": "file", "desc": "唯一后端入口"}}, {{"path": "bot_utils", "type": "dir", "desc": "工具函数包"}}]
 
 项目框架文件内容：
 ---

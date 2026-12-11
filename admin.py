@@ -5,6 +5,8 @@ import shutil
 import json
 import time
 import threading
+import signal
+import sys
 import logging
 logger = logging.getLogger(__name__)
 try:  # 业务埋点（导入失败不影响主流程）
@@ -19,6 +21,7 @@ from plugins.system_ops.wj import backup_project, read_file, write_file, delete_
 from plugins.system_ops.xt import system_status, ping_host
 from plugins.core_utils.aup_tools import aup_execute_shell, aup_run_bash_script
 from aup_core import AUPError, AUPResult
+from aup_core.decorators import coerce_result
 from plugins.core_utils.admin_gh import add_admin, del_admin, list_admin
 from plugins.core_utils.tool_schema_builder import ToolSchemaBuilder, StringSchema, IntegerSchema, BooleanSchema
 from plugins.system_ops.script_runner import run_bash_script, _fix_missing_newlines
@@ -140,7 +143,7 @@ def get_help_text() -> str:
         desc = {
             "备份项目": "打包当前项目代码（生成 zip 到 /root/）",
             "系统状态": "查看 CPU、内存、磁盘使用率",
-            "管理员列表": "列出当前所有管理员 QQ 号",
+            "管理员列表": "列出当前所有管理员账号",
         }.get(cmd, "")
         lines.append(f"- `{cmd}`：{desc}")
 
@@ -201,8 +204,8 @@ def _get_tool_default_desc(tool_name: str) -> str:
         "delete_line": "删除文件指定行",
         "insert_line": "在指定行前插入新行",
         "execute_shell": "执行任意 Shell 命令（高危，仅限主管理员）",
-        "add_admin": "添加新管理员（参数：QQ号）",
-        "del_admin": "删除管理员（参数：QQ号）",
+        "add_admin": "添加新管理员（参数：账号）",
+        "del_admin": "删除管理员（参数：账号）",
         "set_group_chat_enabled": "开启或关闭群聊功能",
         "get_group_chat_status": "查询当前群聊功能状态",
         "download_m3u8": "从m3u8链接下载视频，支持加密流自动解密合并；长清单转入后台任务返回 task_id。参数：url(必填)、referer(可选)、output_name(可选)",
@@ -339,9 +342,22 @@ def _render_aup_result(res: "AUPResult") -> str:
     )
 
 
-# ===== [生态收敛] 工具级心跳：任何工具执行 >60s 自动通知（不限神授模式） =====
+# ===== [生态收敛] 工具级心跳 + 全局硬超时 =====
 TOOL_HEARTBEAT_INTERVAL = 60.0
-_heartbeat_cb = None  # 由上层（dz.py）注册回调，发送飞书心跳
+TOOL_TIMEOUT_DEFAULT = 120.0
+# 特殊长任务单独放宽；其余工具一律 120s 强制终止
+TOOL_TIMEOUT_OVERRIDES = {
+    "backup_project": 300.0,
+    "download_m3u8": 300.0,
+    "download_audio_mp3": 180.0,
+    "crawl_custom_by_id": 180.0,
+    "crawl_video_link": 180.0,
+    "download_video_by_url": 180.0,
+    "render_python_code": 180.0,
+    "summarize_large_file": 300.0,
+    "win_shell": 600.0,
+}
+_heartbeat_cb = None  # 由上层（dz.py）注册回调，写入本地 outbox 心跳
 
 
 def set_heartbeat_callback(cb):
@@ -390,22 +406,150 @@ def debug_active_tools() -> list[dict]:
         } for item in _ACTIVE_TOOLS]
 
 
-async def _await_with_heartbeat(tool_name: str, coro):
-    """等待协程完成；每 60s 未完成则触发一次心跳回调，直到完成。"""
+async def _await_with_heartbeat(tool_name: str, coro, timeout: float | None = None):
+    """等待协程完成：每 60s 心跳一次；超过全局硬超时强制取消并抛 TOOL_TIMEOUT。"""
+    timeout = float(timeout or TOOL_TIMEOUT_OVERRIDES.get(tool_name, TOOL_TIMEOUT_DEFAULT))
     active_id = _active_begin(tool_name)
+    task = asyncio.ensure_future(coro)
     try:
-        task = asyncio.ensure_future(coro)
-        while True:
-            done, _ = await asyncio.wait({task}, timeout=TOOL_HEARTBEAT_INTERVAL)
-            if task in done:
-                return task.result()
-            if _heartbeat_cb is not None:
-                try:
-                    await _heartbeat_cb(f"[心跳] 工具 {tool_name} 仍在执行中...")
-                except Exception as _e:
-                    logger.warning("[心跳] 发送失败: %s", _e)
+        async def _wait_with_heartbeat():
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=TOOL_HEARTBEAT_INTERVAL)
+                if task in done:
+                    return task.result()
+                if _heartbeat_cb is not None:
+                    try:
+                        await _heartbeat_cb(f"[心跳] 工具 {tool_name} 仍在执行中...")
+                    except Exception as _e:
+                        logger.warning("[心跳] 发送失败: %s", _e)
+
+        return await asyncio.wait_for(_wait_with_heartbeat(), timeout=timeout)
+    except asyncio.TimeoutError:
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, timeout=5.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+        except Exception:
+            pass
+        raise AUPError(
+            "TOOL_TIMEOUT",
+            "%s 执行超过 %.0fs，已强制终止" % (tool_name, timeout),
+            suggestion="请拆分任务或调高该工具的超时配置",
+        )
     finally:
         _active_end(active_id)
+
+
+# ===== [硬超时·进程隔离] 同步工具不能留在 to_thread 幽灵线程里 =====
+_SYNC_TOOL_WORKER = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "tool_center", "sync_tool_worker.py"
+)
+
+
+def _kill_process_group(proc) -> None:
+    """杀掉 worker 及其派生的子进程组；用于超时/取消后的兜底回收。"""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+async def _run_sync_tool_isolated(tool_name: str, func, kwargs: dict, sender_id: str):
+    """在独立子进程执行同步工具；父进程超时/取消时整组 kill，线程不会滞留。"""
+    module_path = str(getattr(func, "__module__", "") or "")
+    func_name = str(getattr(func, "__name__", "") or "")
+    if not module_path or not func_name:
+        raise AUPError(
+            "TOOL_ISOLATION_FAILED",
+            "%s 无法定位模块/函数，拒绝回退到 to_thread（避免幽灵线程）" % tool_name,
+            suggestion="请检查工具注册元数据 module_path/func_name",
+        )
+    if not os.path.exists(_SYNC_TOOL_WORKER):
+        raise AUPError(
+            "TOOL_ISOLATION_FAILED",
+            "同步工具 worker 不存在：%s" % _SYNC_TOOL_WORKER,
+            suggestion="请检查部署文件 tool_center/sync_tool_worker.py",
+        )
+    payload = json.dumps(
+        {
+            "module_path": module_path,
+            "func_name": func_name,
+            "kwargs": kwargs,
+            "sender_id": sender_id,
+        },
+        ensure_ascii=False,
+        default=str,
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        _SYNC_TOOL_WORKER,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        start_new_session=True,
+        env=dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"),
+    )
+    try:
+        try:
+            out, err = await proc.communicate(payload.encode("utf-8"))
+        except asyncio.CancelledError:
+            _kill_process_group(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            raise
+    finally:
+        if proc.returncode is None:
+            _kill_process_group(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+
+    stdout = (out or b"").decode("utf-8", "replace")
+    stderr = (err or b"").decode("utf-8", "replace")
+    marker = "HCQ_SYNC_RESULT="
+    line = next((ln for ln in reversed(stdout.splitlines()) if ln.startswith(marker)), None)
+    if line is None:
+        raise AUPError(
+            "TOOL_ISOLATION_FAILED",
+            "%s 同步 worker 无结果（rc=%s）：%s" % (tool_name, proc.returncode, (stderr or stdout)[-500:]),
+            suggestion="请检查 tool_center/sync_tool_worker.py 与工具依赖",
+        )
+    try:
+        data = json.loads(line[len(marker):])
+    except Exception as exc:
+        raise AUPError(
+            "TOOL_ISOLATION_FAILED",
+            "%s 同步 worker 结果无法解析：%s" % (tool_name, exc),
+            suggestion="请检查 worker 输出协议",
+        )
+    if not data.get("ok"):
+        if data.get("aup_error"):
+            raise AUPError(
+                data.get("error_code") or "TOOL_EXECUTION_FAILED",
+                data.get("message") or "同步 worker 执行失败",
+                detail=data.get("detail") or {},
+                fallback_chain=data.get("fallback_chain") or [],
+                suggestion=data.get("suggestion") or "",
+            )
+        raise AUPError(
+            "TOOL_EXECUTION_FAILED",
+            "%s 同步 worker 异常：%s" % (tool_name, data.get("message") or data.get("type") or "未知错误"),
+            suggestion="请检查工具实现与运行环境",
+        )
+    result = data.get("result")
+    if data.get("aup"):
+        return AUPResult.from_dict(result)
+    return coerce_result(result, tool_name, [f"{tool_name}:enter", f"{tool_name}:sync_isolated:ok"])
 
 
 def _normalize_tool_args(args):
@@ -562,6 +706,26 @@ async def execute_tool_directly(
     from plugins.core_utils.security import (
         check_permission, check_tool_roles, check_search_budget, log_audit,
     )
+
+    # [butler] L0-L3 自主策略：默认 shadow 只记录；enforce 时 L3 拦截、L2 提醒后执行
+    _autonomy = None
+    try:
+        from plugins.core_utils.butler.policy import evaluate_tool_call
+        _autonomy = evaluate_tool_call(
+            tool_name, args, sender_id, is_danger=bool(tool.get("is_danger"))
+        )
+        if _autonomy.blocked:
+            deny = AUPResult(
+                status="error",
+                data="自主策略拦截",
+                error_code="AUTONOMY_BLOCKED",
+                suggestion=_autonomy.reason or "该操作被自主策略判定为 L3",
+            )
+            log_audit(tool_name, args, sender_id, deny.to_json(), 0.0, "denied")
+            logger.warning("[butler] 拦截 %s：%s", tool_name, _autonomy.reason)
+            return _render_aup_result(deny)
+    except Exception as _autonomy_err:
+        logger.warning("[butler] 自主策略判定异常（按原流程继续）: %s", _autonomy_err)
 
     allowed, reason = check_permission(tool_name, sender_id, DEFAULT_ADMIN)
     if allowed:
@@ -723,10 +887,15 @@ async def execute_tool_directly(
 
     start_time = time.time()
     try:
-        if asyncio.iscoroutinefunction(func):
-            result = await _await_with_heartbeat(tool_name, func(**valid_params))
+        # @aup_tool 的 wrapper 永远是 async，但它内部对同步函数走 asyncio.to_thread；
+        # 因此必须看 __wrapped__ 的真实类型，同步工具改走可 kill 的子进程。
+        _underlying = getattr(func, "__wrapped__", func)
+        if not inspect.iscoroutinefunction(_underlying):
+            result = await _await_with_heartbeat(
+                tool_name, _run_sync_tool_isolated(tool_name, func, valid_params, sender_id)
+            )
         else:
-            result = await _await_with_heartbeat(tool_name, asyncio.to_thread(func, **valid_params))
+            result = await _await_with_heartbeat(tool_name, func(**valid_params))
 
         elapsed = time.time() - start_time
 
@@ -745,11 +914,15 @@ async def execute_tool_directly(
         logger.info(f"[工具] {tool_name} | 耗时 {elapsed:.2f}s | 状态: 成功")
 
         if result is None:
-            return "执行完成（无输出）"
+            rendered = "执行完成（无输出）"
         # [AUP-集成] 协议渲染边界：AUPResult -> 结构化字符串（解析 status/data/error_code）
-        if isinstance(result, AUPResult):
-            return _render_aup_result(result)
-        return result if isinstance(result, str) else str(result)
+        elif isinstance(result, AUPResult):
+            rendered = _render_aup_result(result)
+        else:
+            rendered = result if isinstance(result, str) else str(result)
+        if _autonomy is not None and _autonomy.warning:
+            rendered = _autonomy.warning + "\n" + rendered
+        return rendered
     except AUPError as e:
         # [AUP-集成] 协议异常专属渲染：AUPError -> AUPResult -> 结构化字符串
         elapsed = time.time() - start_time

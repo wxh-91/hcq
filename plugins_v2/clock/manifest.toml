@@ -1,0 +1,14 @@
+entry = "main:ClockPlugin"
+
+[metadata]
+name = "clock"
+version = "1.0.0"
+author = "hcq"
+description = "本机时间服务 + now 工具"
+
+[dependence]
+pip = []
+mpm = []
+
+[plugin]
+enabled = true

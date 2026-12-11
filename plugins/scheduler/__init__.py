@@ -4,7 +4,7 @@
 基于 APScheduler 自建 AsyncIOScheduler：
   - JobStore：SQLAlchemyJobStore（sqlite:////root/robot/scheduler.db），进程重启自动恢复未执行任务。
   - 触发器：cron（循环）/ date（一次性绝对时间）/ interval（固定间隔）三种模式。
-  - 到点经 notify_bridge 投递「【定时提醒】任务描述」（本地 outbox + Windows 弹窗；飞书在线时顺带飞书）。
+  - 到点经 notify_bridge 投递「【定时提醒】任务描述」（本地 outbox + Windows 弹窗）。
 防呆红线：任务总数上限 10 个；trigger 参数非法直接拒绝；成功返回 task_id。
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ import logging
 import uuid
 from datetime import datetime
 
-from aup_core import aup_tool
+from aup_core import AUPError, aup_tool
 
 logger = logging.getLogger("plugins.scheduler")
 
@@ -77,9 +77,9 @@ _hook_lifecycle()
 
 
 async def _notify_user(text: str) -> None:
-    """R11-notify-bridge：到点提醒统一走 notify_bridge（飞书可选 + 本地 outbox 兜底）。
+    """R11-notify-bridge：到点提醒统一走 notify_bridge（本地 outbox 落盘）。
 
-    关掉飞书后提醒仍然落盘，进程重启后 SQLAlchemyJobStore 恢复的任务照常触发。
+    提醒始终落盘，进程重启后 SQLAlchemyJobStore 恢复的任务照常触发。
     函数名与所在模块保持不变 —— job_state 里存的是 `plugins.scheduler:_notify_user`，
     改名会让已持久化的任务无法恢复。
     """
@@ -145,7 +145,7 @@ def _build_trigger(
                 "cron=循环任务（同时传 cron_expr 五段式，如 \"0 8 * * *\" 每天早上8点）；"
                 "date=一次性绝对时间（同时传 run_date，如 \"2026-10-26 12:00:00\"，到点执行一次后自动移除）；"
                 "interval=固定间隔循环（同时传 interval_hours/interval_minutes/interval_seconds 之一，如每隔2小时传 interval_hours=2；interval 任务跨天持续运行属正常现象，用户说「每隔/每XX小时/每XX分钟」时直接用 interval 模式，不要被「今天/明天/仅今天」等日期限定词干扰而放弃调用）。"
-                "到点经本地通知器投递「【定时提醒】+任务描述」（写入本地 outbox 并弹 Windows 卡片；飞书已退场）。任务上限 10 个。"
+                "到点经本地通知器投递「【定时提醒】+任务描述」（写入本地 outbox 并弹 Windows 卡片）。任务上限 10 个。"
                 "注意：当前系统时间已注入模型上下文，涉及「今天/明天/半小时后」等相对时间请基于当前时间推导出绝对时间后使用 date 模式（传 run_date），不要用 cron 模拟单次任务。",
     category="system",
     is_danger=False,
@@ -192,9 +192,11 @@ async def schedule_task(
             interval_seconds=interval_seconds,
         )
     except ValueError as e:
-        return _err("触发器参数无效：%s" % e)
+        raise AUPError("SCHEDULE_TRIGGER_INVALID", "触发器参数无效：%s" % e,
+                       suggestion="trigger_type 只能是 cron / date / interval")
     if _job_count() >= MAX_JOBS:
-        return _err("定时任务已达上限 %d 个，请先取消部分任务再注册" % MAX_JOBS)
+        raise AUPError("SCHEDULE_LIMIT", "定时任务已达上限 %d 个，请先取消部分任务再注册" % MAX_JOBS,
+                       suggestion="请先取消部分任务")
     task_id = "sched_%s" % uuid.uuid4().hex[:8]
     text = "【定时提醒】%s" % task_desc
     try:
@@ -206,7 +208,8 @@ async def schedule_task(
             replace_existing=True,
         )
     except Exception as e:
-        return _err("任务注册失败：%s" % type(e).__name__)
+        raise AUPError("SCHEDULE_REGISTER_FAILED", "任务注册失败：%s" % type(e).__name__,
+                       suggestion="请检查调度器状态")
     logger.info(
         "[scheduler] 已注册任务 %s：%s | trigger=%s | cron=%s run_date=%s interval=%s/%s/%s",
         task_id, task_desc, trigger_type, cron_expr, run_date, interval_hours, interval_minutes, interval_seconds,

@@ -2,9 +2,9 @@
 """Visual Arts Toolkit 插件 —— 数学与几何绘图工具箱。
 
 对外 AUP 工具：
-  render_python_code(code, filename)    [宏]   执行 Python 绘图代码 → 生成图片 → 自动飞书发送
+  render_python_code(code, filename)    [宏]   执行 Python 绘图代码 → 生成图片 → 自动本地交付（delivery 插件）
   draw_math_functions(functions, x_range, filename)  [原子] 数学函数图像（正比例/反比例/二次函数等）
-  draw_geometric_shapes(shapes, filename)  [宏]  基础几何图形组合渲染（如用椭圆+三角形拼"蓝鲸"）→ 自动发送
+  draw_geometric_shapes(shapes, filename)  [宏]  基础几何图形组合渲染（如用椭圆+三角形拼"蓝鲸"）→ 自动本地交付
 
 依赖：matplotlib（headless agg backend）、PIL。
 坐标约定：数学坐标（x 向右，y 向上），matplotlib 渲染，隐藏坐标轴。
@@ -22,7 +22,7 @@ import os
 import subprocess
 import sys
 
-from aup_core import aup_tool
+from aup_core import AUPError, aup_tool
 
 
 logger = logging.getLogger("plugins.visual_arts")
@@ -76,7 +76,7 @@ def _is_image(path: str) -> bool:
     description=(
         "[宏] 执行 Python 绘图代码并发送图片：传入一段 Python 代码（使用 matplotlib 或 PIL），"
         "工具内部在隔离子进程执行，代码中必须把图片保存为参数 filename 指定的文件名"
-        "（相对路径即可，工具会自动定位输出目录），执行成功后自动调用 feishu_send_image 发送给用户。"
+        "（相对路径即可，工具会自动定位输出目录），执行成功后自动登记为可下载附件。"
         "适用于 AI 用代码绘制任意图像（如 turtle/matplotlib 风格的自定义图形）。"
         "若代码报错，工具会返回完整报错信息，AI 应修正代码后重试。"
     ),
@@ -102,7 +102,8 @@ async def render_python_code(code: str, filename: str) -> str:
         with open(tmp_py, "w", encoding="utf-8") as f:
             f.write(script)
     except Exception as e:
-        return "❌ 无法写入临时脚本：%s" % type(e).__name__
+        raise AUPError("RENDER_SETUP_FAILED", "无法写入临时脚本：%s" % type(e).__name__,
+                       suggestion="请检查 visual_arts_tmp 目录权限")
     try:
         proc = subprocess.run(
             [VENV_PY, tmp_py],
@@ -112,7 +113,8 @@ async def render_python_code(code: str, filename: str) -> str:
             timeout=120,
         )
     except subprocess.TimeoutExpired:
-        return "❌ 代码执行超时（120 秒），已终止。请检查是否有死循环或过重计算。"
+        raise AUPError("RENDER_TIMEOUT", "代码执行超时（120 秒），已终止",
+                       suggestion="请检查是否有死循环或过重计算")
     finally:
         try:
             os.remove(tmp_py)
@@ -120,18 +122,20 @@ async def render_python_code(code: str, filename: str) -> str:
             pass
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "未知错误").strip()
-        return "❌ 代码执行失败（exit=%s），报错信息如下，请修正代码后重试：\n%s" % (proc.returncode, err[-2000:])
+        raise AUPError("RENDER_FAILED", "代码执行失败（exit=%s）：%s" % (proc.returncode, err[-2000:]),
+                       suggestion="请修正代码后重试")
     if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-        return "❌ 代码执行成功但未在 %s 生成图片。请确认代码中把图片保存为 filename（例如 plt.savefig('%s')）" % (out_path, fname)
+        raise AUPError("RENDER_NO_IMAGE", "代码执行成功但未生成图片：%s" % out_path,
+                       suggestion="请确认代码中把图片保存为 filename（例如 plt.savefig('%s')）" % fname)
     if not _is_image(out_path):
-        return "❌ %s 不是有效图片文件。请确认代码输出的是 PNG/JPG 图片。" % out_path
+        raise AUPError("RENDER_BAD_IMAGE", "%s 不是有效图片文件" % out_path,
+                       suggestion="请确认代码输出的是 PNG/JPG 图片")
     # 发送
-    try:
-        from plugins.feishu_delivery import feishu_send_image
-        sent = await feishu_send_image(out_path)
-    except Exception as e:
-        return "✅ 图片已生成（%s），但自动发送失败：%s" % (out_path, type(e).__name__)
-    return "✅ 图片已生成并发送：%s（%s）" % (out_path, sent)
+    from plugins.core_utils import file_delivery
+    rec = file_delivery.register_file(out_path, mime="image/png")
+    if not rec:
+        return "✅ 图片已生成：%s（附件登记失败，文件保留在本地）" % out_path
+    return "✅ 图片已生成：%s\n%s" % (out_path, file_delivery.marker(rec))
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +147,7 @@ async def render_python_code(code: str, filename: str) -> str:
         "[原子] 数学函数图像绘制：传入函数表达式列表（如 [\"x**2\", \"2*x\", \"1/x\"]，隐式 y=），"
         "和 x 取值范围（如 [-10, 10]），生成一张函数图像并返回图片路径。"
         "支持正比例、反比例、二次函数、三角函数等任意数学表达式。"
-        "返回的是本地图片路径，如需发送给用户请再调用 feishu_send_image。"
+        "返回本地图片路径与可下载附件标记，无需再调用其他投递工具。"
     ),
     category="visual",
     is_danger=False,
@@ -203,7 +207,7 @@ async def draw_math_functions(functions: list, x_range: list, filename: str = "f
         plt.close(fig)
     except Exception as e:
         return "❌ 绘图失败：%s" % str(e)[-1000:]
-    return "✅ 图片已生成：%s（函数数=%d，x∈[%s, %s]）。如需发送请调用 feishu_send_image。" % (
+    return "✅ 图片已生成：%s（函数数=%d，x∈[%s, %s]）。已自动登记为可下载附件。" % (
         out_path, len(functions), xmin, xmax)
 
 
@@ -214,7 +218,7 @@ async def draw_math_functions(functions: list, x_range: list, filename: str = "f
     name="draw_geometric_shapes",
     description=(
         "[宏] 基础几何图形组合渲染：传入图形 JSON 数组，工具用 matplotlib 把椭圆/圆/矩形/三角形/多边形/线段"
-        "按坐标组合渲染成一张图，并自动调用 feishu_send_image 发送给用户。"
+        "按坐标组合渲染成一张图，并自动登记为可下载附件。"
         "适用于用基础几何形状拼出具体物体（如用椭圆+三角形组合画鲸鱼）。"
         "支持图形类型：ellipse(center,radius,color)、circle(center,r,color)、rectangle(center,width,height,color)、"
         "triangle(points,color)、polygon(points,color)、line(points,color)。"
@@ -331,12 +335,11 @@ async def draw_geometric_shapes(shapes: list, filename: str = "shapes.png") -> s
         plt.close(fig)
     except Exception as e:
         return "❌ 渲染失败：%s" % str(e)[-1000:]
-    try:
-        from plugins.feishu_delivery import feishu_send_image
-        sent = await feishu_send_image(out_path)
-    except Exception as e:
-        return "✅ 图片已生成（%s），但自动发送失败：%s" % (out_path, type(e).__name__)
-    return "✅ 图片已生成并发送：%s（%s）" % (out_path, sent)
+    from plugins.core_utils import file_delivery
+    rec = file_delivery.register_file(out_path, mime="image/png")
+    if not rec:
+        return "✅ 图片已生成：%s（附件登记失败，文件保留在本地）" % out_path
+    return "✅ 图片已生成：%s\n%s" % (out_path, file_delivery.marker(rec))
 
 
 # ---------------------------------------------------------------------------

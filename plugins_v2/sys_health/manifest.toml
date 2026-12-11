@@ -1,0 +1,14 @@
+entry = "main:SysHealthPlugin"
+
+[metadata]
+name = "sys_health"
+version = "1.0.0"
+author = "hcq"
+description = "依赖 clock 服务的运行时长报告工具"
+
+[dependence]
+pip = []
+mpm = ["clock"]
+
+[plugin]
+enabled = true

@@ -16,7 +16,7 @@ import urllib.request
 from datetime import datetime
 from urllib.parse import urlparse
 
-from aup_core import aup_tool
+from aup_core import AUPError, aup_tool
 from plugins.core_utils import file_delivery, trust, async_outbox
 from memory_center import MemoryCenter
 
@@ -746,13 +746,20 @@ async def download_audio_mp3(url: str, output_name: str = None) -> str:
             if os.path.getsize(p) > 0]
     changed = [p for p in mp3s if os.path.basename(p) not in before
                or os.path.getmtime(p) > before[os.path.basename(p)]]
-    # 防幻觉：yt-dlp 非零退出，或本轮没有任何新增/改写的 MP3 时，
-    # 绝不回退复用下载目录里的旧 MP3 并误报成功（避免旧文件被当成新产物发卡）。
-    if proc.returncode != 0 or not changed:
+    # 重复请求：yt-dlp 已确认同名文件存在且退出码为 0，可安全地复用该文件，
+    # 但仍要求目标文件名与本次解析出的 stem 完全一致，避免拿旧文件冒充新产物。
+    target_guess = os.path.join(DOWNLOAD_MP3_DIR, stem + ".mp3")
+    reused = (proc.returncode == 0
+              and "has already been downloaded" in out_tail
+              and os.path.exists(target_guess)
+              and os.path.getsize(target_guess) > 0)
+    # 防幻觉：yt-dlp 非零退出，或本轮没有任何新增/改写的 MP3，且不是明确的
+    # “已下载”复用时，绝不回退复用下载目录里的旧 MP3 并误报成功。
+    if proc.returncode != 0 or (not changed and not reused):
         return json.dumps(
             {"success": False, "error": "音频提取失败，未生成新的 MP3",
              "log_tail": out_tail[-300:]}, ensure_ascii=False)
-    target = max(changed, key=os.path.getmtime)
+    target = target_guess if reused else max(changed, key=os.path.getmtime)
     # 标题缺失/被解析成 None 时，回退用 BV/avid 作为文件名
     _m = re.search(r"(BV[0-9A-Za-z]+)", url or "")
     _stem = os.path.splitext(os.path.basename(target))[0]
@@ -773,6 +780,7 @@ async def download_audio_mp3(url: str, output_name: str = None) -> str:
         "path": target,
         "size_bytes": size,
         "size_kb": round(size / 1024, 1),
+        "reused": reused,
         "log_tail": out_tail[-300:],
     }
     if rec:
@@ -799,7 +807,11 @@ async def download_task_status(task_id: str) -> str:
     _load_tasks()
     rec = _TASKS.get(task_id)
     if not rec:
-        return json.dumps({"success": False, "error": "任务不存在或已被清理"}, ensure_ascii=False)
+        raise AUPError(
+            "DOWNLOAD_TASK_NOT_FOUND",
+            "下载任务不存在或已被清理：%s" % str(task_id)[:120],
+            suggestion="请确认 task_id 是否正确，或重新发起下载",
+        )
     pct = round(rec["done"] / rec["total"] * 100, 1) if rec.get("total") else 0.0
     return json.dumps({
         "success": True,

@@ -3,8 +3,8 @@
 
 不经过用户的聊天请求，直接按协议等级处置：
   - 协议三：记录日志 + 封禁 IP（无需汇报）
-  - 协议二：终止可疑进程 + 清理端口 + QQ 警告
-  - 协议一：切断外网 + 强制重启服务 + 紧急求救 QQ
+  - 协议二：终止可疑进程 + 清理端口 + 本地警告
+  - 协议一：切断外网 + 强制重启服务 + 本地紧急报警
 
 安全双模式：
   - DRY-RUN（默认）：所有处置动作记录为 SecurityAction 审计日志，不真执行
@@ -12,8 +12,7 @@
   - REAL（DEFENSE_REAL=1 显式开启）：真实执行动作，通过 admin.execute_tool_directly
     走完整权限校验 + 审计链路；AI 介入通过 ai.safe_api_request 生成阻断命令。
 
-QQ 推送为可注入 notifier：生产由 nonebot Bot 注入（bot.send_private_msg），
-测试/演示注入 stub notifier 收集消息产物。
+报警统一写入本地 notify outbox，不依赖任何第三方聊天通道。
 """
 from __future__ import annotations
 import os
@@ -85,18 +84,18 @@ async def _exec_via_admin(tool_name: str, args: dict) -> str:
     """
     try:
         from cl import DEFAULT_ADMIN
-        admin_qq = str(DEFAULT_ADMIN)
+        admin_ref = str(DEFAULT_ADMIN)
     except Exception:
-        admin_qq = "1556998894"   # 兜底：cl.DEFAULT_ADMIN
+        admin_ref = "1556998894"   # 兜底：cl.DEFAULT_ADMIN
     from import_center import get_service
     admin = get_service("admin") if get_service("admin") else None
     if admin is None:
         import admin as _admin
-        return await _admin.execute_tool_directly(tool_name, args, admin_qq)
+        return await _admin.execute_tool_directly(tool_name, args, admin_ref)
     fn = getattr(admin, "execute_tool_directly", None)
     if fn is None:
         return "admin 服务无 execute_tool_directly"
-    return await fn(tool_name, args, admin_qq)
+    return await fn(tool_name, args, admin_ref)
 
 
 # 动作清单：action -> 执行体（返回人读结果字符串）
@@ -148,38 +147,22 @@ async def ai_intervene(event: SecurityEvent) -> str:
 
 
 # ---------------------------------------------------------------------------
-# QQ 推送（可注入 notifier）
+# 本地报警（统一落入 notify outbox）
 # ---------------------------------------------------------------------------
-class QQNotifier:
-    """QQ 报警通道：生产注入 nonebot Bot；测试注入 stub。"""
-
-    def __init__(self):
-        self._sender: Optional[Callable] = None
-        self._admin_qq: Optional[int] = None
-
-    def attach(self, sender: Callable, admin_qq: int) -> None:
-        """生产绑定：sender = lambda text: bot.send_private_msg(user_id=admin_qq, message=text)"""
-        self._sender = sender
-        self._admin_qq = admin_qq
+class AlertNotifier:
+    """本地报警通道：直接写 notify outbox，不依赖外部 IM。"""
 
     async def send(self, text: str) -> str:
-        if self._sender is None:
-            # [R11-local-fallback] 未注入通道（飞书关闭）时落本地 outbox，报警不丢
-            try:
-                from plugins.core_utils.notify_bridge import notify
-
-                await notify(text, title="防御报警", level="alert")
-                return "[LOCAL-SENT] %s" % text
-            except Exception:
-                return "[QQ-UNBOUND] 未注入 notifier，报警消息已生成：%s" % text
         try:
-            await self._sender(text)
-            return "[QQ-SENT] %s" % text
+            from plugins.core_utils.notify_bridge import notify
+            await notify(text, title="防御报警", level="alert")
+            return "[LOCAL-SENT] %s" % text
         except Exception as e:
-            return "[QQ-FAIL] %s 推送失败: %s" % (text, type(e).__name__)
+            logger.warning("防御报警落盘失败: %s", e)
+            return "[LOCAL-FAIL] %s" % text
 
 
-qq_notifier = QQNotifier()
+alert_notifier = AlertNotifier()
 
 
 class Enforcer:
@@ -249,7 +232,7 @@ class Enforcer:
         if event.level == 1:
             advice = await self._ai_advice(event)
             lines.append("AI 阻断建议：%s" % advice)
-        await qq_notifier.send("\n".join(lines))
+        await alert_notifier.send("\n".join(lines))
 
 
 enforcer = Enforcer()

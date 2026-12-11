@@ -38,7 +38,7 @@ MACRO_TOOLS = {
     "win_shell",
     "gui_shopping_login",
     "gui_shopping_assistant",
-    "feishu_send_file",
+    "deliver_file",
     "web_security_audit",
 }
 
