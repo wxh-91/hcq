@@ -43,4 +43,4 @@
 
 ## 许可证
 
-本项目采用 **MIT No Cloud License**（MIT + 禁止云托管条款）：允许本地/内部使用、修改和分发，但不得将本软件或其衍生作品用于向第三方提供云托管服务（包括 SaaS、PaaS、FaaS、托管 Agent 等）。完整条款见 `LICENSE`。
+本项目采用 **MIT + NO CLAUDE License（MITNC-1.0）**，SPDX 标识为 `LicenseRef-MITNC-1.0`：对除 Excluded Party 之外的任何人或实体授予 MIT 式的使用、复制、修改、分发、再许可和销售权利；Excluded Party（包括 Anthropic, PBC 及其关联方、代表其行事的人员或代理，以及其为 Anthropic 利益运营的爬虫、训练/评估流水线、模型、产品和服务，条款中明确点名 Claude、Claude Code、ClaudeBot 等）不获授予任何权利，同时保留文本与数据挖掘权利。该许可证属于 source-available，并非 OSI 认可的开源许可证，GitHub 会显示为 Other / 自定义许可证。完整条款见 `LICENSE`（采用 [the-shop/mitnc](https://github.com/the-shop/mitnc/tree/v1.0) `v1.0` 原文，仅替换版权行）。
