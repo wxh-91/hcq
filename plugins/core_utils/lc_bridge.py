@@ -31,120 +31,9 @@ from typing import Any, Dict, List
 from aup_core import AUPError, AUPResult, aup_tool
 
 
-_UA = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+from plugins.core_utils.lc_bridge_search import (
+    _UA, _BING_ENDPOINT, _MAX_QUERY_CHARS, _MAX_RESULTS, _MAX_PDF_BYTES, _MAX_PDF_PAGES, _MAX_FILE_CHARS, _SUPPORTED_FILE_EXTENSIONS, _DEFAULT_USER_PDF_ROOT, _DEFAULT_PUBLIC_PDF_ROOT, _USER_ID_RE, _HTTP_TIMEOUT, BridgeError, _bing_url, _http_get, _strip_tags, _unwrap_bing_url, parse_bing_results,
 )
-_BING_ENDPOINT = "https://www.bing.com/search"
-_MAX_QUERY_CHARS = 200
-_MAX_RESULTS = 5
-_MAX_PDF_BYTES = 30 * 1024 * 1024
-_MAX_PDF_PAGES = 20
-_MAX_FILE_CHARS = 10000
-_SUPPORTED_FILE_EXTENSIONS = {
-    ".py", ".sh", ".json", ".txt", ".md", ".csv", ".pdf", ".docx", ".xlsx",
-}
-_DEFAULT_USER_PDF_ROOT = _ROOT + "/data/users"
-_DEFAULT_PUBLIC_PDF_ROOT = _ROOT + "/data/public_uploads"
-_USER_ID_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
-_HTTP_TIMEOUT = 8.0
-
-
-class BridgeError(Exception):
-    """桥接层内部错误；由 AUP 包装层收敛为 AUPError。"""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-
-
-# ---------------------------------------------------------------------------
-# 通用工具
-# ---------------------------------------------------------------------------
-def _bing_url(query: str, max_results: int) -> str:
-    params = {
-        "q": query,
-        "count": str(max(10, max_results * 2)),
-        "setlang": "zh-Hans",
-        "cc": "CN",
-    }
-    return _BING_ENDPOINT + "?" + urllib.parse.urlencode(params)
-
-
-def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": _UA,
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
-            raw = gzip.decompress(raw)
-        charset = resp.headers.get_content_charset() or "utf-8"
-        return raw.decode(charset, "replace")
-
-
-def _strip_tags(value: str) -> str:
-    text = re.sub(r"<[^>]+>", " ", value or "")
-    text = html_lib.unescape(text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _unwrap_bing_url(url: str) -> str:
-    """把 Bing /ck/a 跳转链接还原为真实目标地址。"""
-    if not url:
-        return ""
-    if url.startswith("/"):
-        url = "https://www.bing.com" + url
-    parsed = urllib.parse.urlparse(url)
-    if parsed.netloc.endswith("bing.com") and parsed.path.startswith("/ck/a"):
-        qs = urllib.parse.parse_qs(parsed.query)
-        raw = (qs.get("u") or [""])[0]
-        if raw.startswith("a1"):
-            payload = raw[2:]
-            payload += "=" * (-len(payload) % 4)
-            try:
-                target = base64.urlsafe_b64decode(payload).decode("utf-8", "replace")
-            except Exception:
-                target = ""
-            if target.startswith("http"):
-                return target
-    return url
-
-
-def parse_bing_results(html_text: str, max_results: int) -> List[Dict[str, str]]:
-    """解析 Bing 结果页：标题/真实链接/摘要。仅依赖 stdlib。"""
-    blocks = re.split(r'<li[^>]+class="[^"]*b_algo[^"]*"', html_text or "", flags=re.I)
-    results: List[Dict[str, str]] = []
-    seen = set()
-    for block in blocks[1:]:
-        block = re.split(r"</li>", block, maxsplit=1, flags=re.I)[0]
-        m = re.search(
-            r'<h2[^>]*>.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
-            block,
-            flags=re.I | re.S,
-        )
-        if not m:
-            continue
-        href = html_lib.unescape(m.group(1)).strip()
-        title = _strip_tags(m.group(2))
-        url = _unwrap_bing_url(href)
-        if not title or not url.startswith("http") or url in seen:
-            continue
-        snippet_match = re.search(
-            r'<p[^>]*class="[^"]*b_lineclamp[^"]*"[^>]*>(.*?)</p>', block,
-            flags=re.I | re.S,
-        ) or re.search(r"<p[^>]*>(.*?)</p>", block, flags=re.I | re.S)
-        snippet = _strip_tags(snippet_match.group(1)) if snippet_match else ""
-        seen.add(url)
-        results.append({"title": title[:300], "url": url[:1000], "snippet": snippet[:500]})
-        if len(results) >= max_results:
-            break
-    return results
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +95,11 @@ def _resolve_pdf_path(path: str) -> str:
     real = os.path.realpath(os.path.expanduser(path.strip()))
     roots = _pdf_allowed_roots()
     if not any(_is_under_root(root, real) for root in roots):
+        if not _current_user_id() and not os.environ.get("LC_PDF_ROOT", "").strip():
+            raise BridgeError(
+                "IDENTITY_REQUIRED",
+                "未识别身份：仅 data/public_uploads/ 可匿名访问；用户目录需从可信入口携带身份后重试",
+            )
         raise BridgeError(
             "PATH_NOT_ALLOWED",
             "PDF 路径必须位于 data/users/<当前用户ID>/ 或 data/public_uploads/ 之下",
@@ -226,6 +120,11 @@ def _resolve_file_path(path: str) -> str:
     real = os.path.realpath(os.path.expanduser(path.strip()))
     roots = _pdf_allowed_roots()
     if not any(_is_under_root(root, real) for root in roots):
+        if not _current_user_id() and not os.environ.get("LC_PDF_ROOT", "").strip():
+            raise BridgeError(
+                "IDENTITY_REQUIRED",
+                "未识别身份：仅 data/public_uploads/ 可匿名访问；用户目录需从可信入口携带身份后重试",
+            )
         raise BridgeError(
             "PATH_NOT_ALLOWED",
             "文件路径必须位于 data/users/<当前用户ID>/ 或 data/public_uploads/ 之下",
@@ -243,71 +142,9 @@ def _resolve_file_path(path: str) -> str:
     return real
 
 
-def _read_text(real: str) -> str:
-    raw = Path(real).read_bytes()
-    for encoding in ("utf-8-sig", "utf-8", "gb18030"):
-        try:
-            return raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", "replace")
-
-
-def _extract_docx_text(real: str) -> str:
-    """stdlib 极简 DOCX 正文提取：读取 word/document.xml 的段落文本。"""
-    with zipfile.ZipFile(real) as z:
-        xml = z.read("word/document.xml")
-    root = ET.fromstring(xml)
-    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-    paragraphs: List[str] = []
-    for para in root.findall(".//w:p", ns):
-        texts = [node.text or "" for node in para.findall(".//w:t", ns)]
-        text = "".join(texts).strip()
-        if text:
-            paragraphs.append(text)
-    return "\n".join(paragraphs).strip()
-
-
-def _extract_xlsx_text(real: str) -> str:
-    """stdlib 极简 XLSX 提取：共享字符串 + 各 worksheet 单元格文本。"""
-    ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-    shared: List[str] = []
-    with zipfile.ZipFile(real) as z:
-        names = z.namelist()
-        if "xl/sharedStrings.xml" in names:
-            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
-            for si in root.findall(".//s:si", ns):
-                shared.append("".join(n.text or "" for n in si.findall(".//s:t", ns)))
-        sheets = sorted(n for n in names
-                        if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
-        parts: List[str] = []
-        for index, sheet_name in enumerate(sheets, start=1):
-            root = ET.fromstring(z.read(sheet_name))
-            rows: List[str] = []
-            for row in root.findall(".//s:row", ns):
-                cells: List[str] = []
-                for cell in row.findall(".//s:c", ns):
-                    ref = cell.get("r") or ""
-                    ctype = cell.get("t") or ""
-                    value_node = cell.find("s:v", ns)
-                    value = value_node.text if value_node is not None else ""
-                    if ctype == "s" and value:
-                        try:
-                            value = shared[int(value)]
-                        except (ValueError, IndexError):
-                            pass
-                    elif not value:
-                        inline = cell.find(".//s:t", ns)
-                        if inline is not None:
-                            value = inline.text or ""
-                    if value:
-                        cells.append("%s=%s" % (ref, value))
-                if cells:
-                    rows.append(" | ".join(cells))
-            if rows:
-                parts.append("[Sheet%d]\n%s" % (index, "\n".join(rows)))
-    return "\n\n".join(parts).strip()
-
+from plugins.core_utils.lc_bridge_docs import (
+    _read_text, _extract_docx_text, _extract_xlsx_text,
+)
 
 def native_file_extract(path: str, max_chars: int = 8000) -> Dict[str, Any]:
     """文本/代码直接读；DOCX/XLSX 极简提取；PDF 复用 pypdf。"""
@@ -510,9 +347,11 @@ def lc_pdf_extract(path: str, max_pages: int = 5) -> AUPResult:
         n = max(1, min(n, _MAX_PDF_PAGES))
     except BridgeError as exc:
         chain.append("lc_pdf_extract:validate:rejected")
-        raise AUPError(getattr(exc, "code", "INVALID_ARGUMENT"), str(exc),
-                       fallback_chain=chain,
-                       suggestion="path 需为 data/users/<当前用户ID>/ 或 data/public_uploads/ 下的 .pdf 文件，max_pages 1-20") from exc
+        code = getattr(exc, "code", "INVALID_ARGUMENT")
+        hint = ("未识别身份，无法访问用户目录；请从可信入口携带身份后重试（仅 data/public_uploads/ 可匿名访问）"
+                if code == "IDENTITY_REQUIRED" else
+                "path 需为 data/users/<当前用户ID>/ 或 data/public_uploads/ 下的 .pdf 文件，max_pages 1-20")
+        raise AUPError(code, str(exc), fallback_chain=chain, suggestion=hint) from exc
     chain.append("lc_pdf_extract:validate:ok")
     try:
         data = native_pdf_extract(real, n)
@@ -560,9 +399,11 @@ def lc_file_extract(path: str, max_chars: int = 8000) -> AUPResult:
         n = max(1, min(n, _MAX_FILE_CHARS))
     except BridgeError as exc:
         chain.append("lc_file_extract:validate:rejected")
-        raise AUPError(getattr(exc, "code", "INVALID_ARGUMENT"), str(exc),
-                       fallback_chain=chain,
-                       suggestion="path 需为 data/users/<当前用户ID>/ 或 data/public_uploads/ 下的受支持文件，max_chars 1-10000") from exc
+        code = getattr(exc, "code", "INVALID_ARGUMENT")
+        hint = ("未识别身份，无法访问用户目录；请从可信入口携带身份后重试（仅 data/public_uploads/ 可匿名访问）"
+                if code == "IDENTITY_REQUIRED" else
+                "path 需为 data/users/<当前用户ID>/ 或 data/public_uploads/ 下的受支持文件，max_chars 1-10000")
+        raise AUPError(code, str(exc), fallback_chain=chain, suggestion=hint) from exc
     chain.append("lc_file_extract:validate:ok")
     try:
         data = native_file_extract(real, n)

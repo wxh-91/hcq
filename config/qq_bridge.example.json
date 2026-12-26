@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "onebot_config_path": "/path/to/napcat/config/onebot11.json",
+  "bot_qq": "1000000000",
+  "hcq_base_url": "http://127.0.0.1:18082",
+  "hcq_model": "deepseek-flash-official",
+  "hcq_timeout_seconds": 300,
+  "private": {
+    "enabled": true,
+    "require_friend": true
+  },
+  "group": {
+    "enabled": true,
+    "note": "群聊 @ 启用无工具纯聊天/情绪价值；不承载工作流与交付物，完整容器隔离仍待部署"
+  },
+  "private_error_reply": "HCQ 后端当前不可用，请稍后再试。",
+  "log_dir": "workspace/qq_bridge",
+  "group_error_reply": "我刚刚走神了，再 @ 我一下～"
+}

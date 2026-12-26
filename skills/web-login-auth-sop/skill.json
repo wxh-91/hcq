@@ -1,0 +1,28 @@
+{
+  "api_version": "1.0",
+  "id": "web-login-auth-sop",
+  "version": "1.0.0",
+  "title": "网站登录态失效处理建议",
+  "summary": "页面提示登录或登录态失效时，先确认目标站点与现有凭证配置，再请用户在受控窗口完成登录。",
+  "mode": "advisory",
+  "status": "active",
+  "owner": "hcq-core",
+  "scope": {
+    "capabilities": ["tool:auth_playwright_fetch", "tool:auth_http_request"],
+    "keywords": ["登录态", "登录失效", "扫码登录", "请登录", "passport", "凭证"]
+  },
+  "principles": [
+    "不向模型输出或日志写入账号密码、Cookie、Token 明文。",
+    "登录只能在用户明确要求的授权范围内进行，不能借登录读取无关账号数据。"
+  ],
+  "steps": [
+    "确认失效提示、目标 URL 与当前任务授权。",
+    "通过已授权的登录态获取能力打开受控登录窗口，由用户本人完成验证。",
+    "登录完成后先用只读请求验证会话有效，再继续原任务。"
+  ],
+  "acceptance": ["登录态验证请求成功，且未泄露任何凭证明文。"],
+  "failure_branches": ["用户取消或多次验证失败时停止尝试，报告未达成并等待用户指示。"],
+  "compatibility": {"skill_api": ">=1.0,<2.0"},
+  "source": {"type": "migrated_legacy_knowledge", "ref": "knowledge.db:skill_base:5,6"},
+  "tags": ["auth", "advisory"]
+}

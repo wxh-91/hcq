@@ -210,6 +210,11 @@ async def route_after_request(state: GraphState, runtime: Runtime[GraphContext])
 
 # ---------------------------------------------------------------- on_tool_calling
 
+def repeat_key(tool_name: str, args) -> str:
+    """工具+参数判重 key（worker 与 engine 共用，防止两份规则漂移）。"""
+    return "%s|%s" % (str(tool_name or ""), json.dumps(args or {}, ensure_ascii=False, sort_keys=True)[:300])
+
+
 async def invoke_tools(state: GraphState, runtime: Runtime[GraphContext]) -> Dict[str, Any]:
     ctx = runtime.context
     surface = ctx.get("tool_surface")
@@ -222,33 +227,58 @@ async def invoke_tools(state: GraphState, runtime: Runtime[GraphContext]) -> Dic
         seen = {}
         ctx["_tool_seen"] = seen
     repeat_limit = int(config.get("ENGINE_TOOL_REPEAT_LIMIT", 2))
-    for call in (last.tool_calls or [] if last else []):
-        name = call.get("name") or ""
-        args = call.get("args") or {}
-        key = "%s|%s" % (name, json.dumps(args, ensure_ascii=False, sort_keys=True)[:300])
-        seen[key] = seen.get(key, 0) + 1
-        tool = tools.get(name)
-        started = time.time()
-        if seen[key] > repeat_limit:
-            content, status = ("同一工具、同一参数本轮已调用 %d 次，判定为循环，已拦截。" % repeat_limit,
-                               "error")
-        elif tool is None:
-            content, status = "工具不在本轮工具面内：%s" % name, "error"
-        else:
-            try:
-                content = _as_text(await tool.ainvoke(args))
-                status = "success"
-            except Exception as exc:  # noqa: BLE001
-                content, status = "工具异常: %s" % exc, "error"
-        elapsed = time.time() - started
-        results.append(ToolMessage(
-            content=content, tool_call_id=call.get("id") or "", name=name,
-            status="success" if status == "success" else "error",
-        ))
-        audit.write(name, args, status, content, elapsed,
-                    session_id=ctx.get("session_id", ""), user_id=ctx.get("user_id", ""),
-                    turn_id=ctx.get("turn_id", ""), shadow=bool(ctx.get("shadow")))
-        trace.append({"step": "tool", "tool": name, "status": status, "elapsed": round(elapsed, 2)})
+    # 身份只从本轮可信 context 写入工具调用链，随 RemoteTool 透传给 hcq_toolhost.py。
+    from . import identity as _identity
+    token = _identity.set_identity(
+        user_id=str(ctx.get("user_id") or ""),
+        role=str(ctx.get("role") or ""),
+        source=str(ctx.get("source") or ""),
+        turn_id=str(ctx.get("turn_id") or ""),
+        session_id=str(ctx.get("session_id") or ""),
+        shadow=bool(ctx.get("shadow")),
+    )
+    try:
+        for call in (last.tool_calls or [] if last else []):
+            name = call.get("name") or ""
+            args = call.get("args") or {}
+            key = repeat_key(name, args)
+            seen[key] = seen.get(key, 0) + 1
+            tool = tools.get(name)
+            started = time.time()
+            if seen[key] > repeat_limit:
+                content, status = ("同一工具、同一参数本轮已调用 %d 次，判定为循环，已拦截。" % repeat_limit,
+                                   "error")
+            elif tool is None:
+                content, status = "工具不在本轮工具面内：%s" % name, "error"
+            else:
+                _gate_deny = None
+                try:
+                    from governance.integration import NATIVE_TOOL_NAMES as _NATIVE, check_engine_tool_gate
+                    if name in _NATIVE:
+                        _dec = check_engine_tool_gate(name, ctx, args)
+                        if _dec.get("action") == "deny":
+                            _gate_deny = "%s (error_code=%s)" % (_dec.get("reason"), _dec.get("code"))
+                except Exception as _gate_err:
+                    _gate_deny = "契约门禁异常，失败关闭 (error_code=CONTRACT_GATE_ERROR): %s" % _gate_err
+                if _gate_deny:
+                    content, status = "契约门禁拒绝: " + _gate_deny, "error"
+                else:
+                    try:
+                        content = _as_text(await tool.ainvoke(args))
+                        status = "success"
+                    except Exception as exc:  # noqa: BLE001
+                        content, status = "工具异常: %s" % exc, "error"
+            elapsed = time.time() - started
+            results.append(ToolMessage(
+                content=content, tool_call_id=call.get("id") or "", name=name,
+                status="success" if status == "success" else "error",
+            ))
+            audit.write(name, args, status, content, elapsed,
+                        session_id=ctx.get("session_id", ""), user_id=ctx.get("user_id", ""),
+                        turn_id=ctx.get("turn_id", ""), shadow=bool(ctx.get("shadow")))
+            trace.append({"step": "tool", "tool": name, "status": status, "elapsed": round(elapsed, 2)})
+    finally:
+        _identity.reset_identity(token)
     return {"messages": results, "trace": trace} if results else None
 
 
@@ -263,11 +293,13 @@ async def finish_turn(state: GraphState, runtime: Runtime[GraphContext]) -> Any:
     reply = _as_text(last.content) if last is not None else ""
     ctx = runtime.context
     try:
-        from plugins.core_utils.conversation_log import append as _log
+        # 影子回复只写 shadow.jsonl，不能污染真实会话/后续记忆检索。
+        if (ctx.get("source") or "") != "shadow":
+            from plugins.core_utils.conversation_log import append as _log
 
-        _log(ctx.get("session_id", ""), "assistant", reply,
-             user_id=ctx.get("user_id", ""), source=ctx.get("source") or "engine",
-             scope=ctx.get("session_id", ""), turn_id=ctx.get("turn_id", ""))
+            _log(ctx.get("session_id", ""), "assistant", reply,
+                 user_id=ctx.get("user_id", ""), source=ctx.get("source") or "engine",
+                 scope=ctx.get("session_id", ""), turn_id=ctx.get("turn_id", ""))
     except Exception:
         pass
     return {"reply": reply, "trace": [{"step": "reply", "chars": len(reply)}]}

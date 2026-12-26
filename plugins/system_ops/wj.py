@@ -141,6 +141,11 @@ async def write_file(filepath, content, backup=True, retries=2):
                     logger.warning("[butler] undo 登记失败（不影响写入）: %s", _undo_err)
             async with aiofiles.open(real_path, 'w', encoding='utf-8') as f:
                 await f.write(content)
+            try:
+                from task_scope import track_artifact
+                track_artifact(real_path, "ephemeral")
+            except Exception:
+                pass
             return f'已写入 {filepath}'
         except (PermissionError, OSError) as e:
             if attempt == retries:
@@ -226,3 +231,65 @@ async def insert_line(filepath, line_num, new_content):
         return f'权限不足，无法操作：{filepath}'
     except Exception as e:
         return f'操作失败：{str(e)}'
+
+
+async def list_dir(filepath: str = ".", max_entries: int = 200) -> str:
+    """列出目录内容（只读）：返回名称、类型、大小。"""
+    try:
+        real_path = _safe_path(filepath)
+    except Exception as e:
+        return f"列目录失败：{str(e)[:200]}"
+    if not os.path.exists(real_path):
+        return f"目录不存在：{filepath}"
+    if not os.path.isdir(real_path):
+        return f"不是目录：{filepath}"
+    entries = []
+    try:
+        with os.scandir(real_path) as it:
+            for n, entry in enumerate(it):
+                if n >= int(max_entries or 200):
+                    entries.append("...（条目过多，已截断）")
+                    break
+                try:
+                    if entry.is_dir():
+                        entries.append("DIR  %s" % entry.name)
+                    else:
+                        entries.append("FILE %s (%d B)" % (entry.name, entry.stat().st_size))
+                except OSError:
+                    entries.append("?    %s" % entry.name)
+    except PermissionError:
+        return f"权限不足，无法列出目录：{filepath}"
+    except Exception as e:
+        return f"列目录失败：{str(e)[:200]}"
+    if not entries:
+        return f"目录为空：{filepath}"
+    return ("目录 %s 共 %d 项：\n" % (filepath, len(entries))) + "\n".join(entries)
+
+
+async def delete_file(filepath: str) -> str:
+    """删除单个文件（不删目录；删除前保留 .bak 供 undo）。"""
+    try:
+        real_path = _safe_path(filepath)
+    except Exception as e:
+        return f"删除失败：{str(e)[:200]}"
+    if not os.path.exists(real_path):
+        return f"文件不存在：{filepath}"
+    if os.path.isdir(real_path):
+        return f"拒绝：{filepath} 是目录，delete_file 只删除单个文件"
+    try:
+        try:
+            if not os.path.exists(real_path + ".bak"):
+                await asyncio.to_thread(shutil.copy2, real_path, real_path + ".bak")
+        except Exception:
+            pass
+        await asyncio.to_thread(os.remove, real_path)
+        try:
+            from plugins.core_utils.butler.undo import register_backup
+            register_backup(real_path + ".bak", real_path, reason="delete_file")
+        except Exception:
+            pass
+        return f"已删除文件：{filepath}"
+    except PermissionError:
+        return f"权限不足，无法删除：{filepath}"
+    except Exception as e:
+        return f"删除失败：{str(e)[:200]}"

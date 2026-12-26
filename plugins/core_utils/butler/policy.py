@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -23,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[3]
 CONFIG_PATH = Path(os.getenv("HCQ_AUTONOMY_CONFIG") or (ROOT / "config" / "autonomy.json"))
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    "version": 1,              # 规则配置版本，随审计日志记录
     "mode": "audit",           # audit | shadow | enforce
     "block_level": 3,          # 仅 enforce：>= 该等级直接拦截
     "warn_level": 2,           # audit/enforce：>= 该等级附一句提醒
@@ -108,12 +110,15 @@ class Decision:
     warning: str = ""
     reason: str = ""
     would_block: bool = False
+    decision_id: str = ""
+    policy_version: Any = 1
 
     def as_dict(self) -> Dict[str, Any]:
         return {
             "tool": self.tool, "level": self.level, "label": self.label,
             "mode": self.mode, "blocked": self.blocked, "warning": self.warning,
             "reason": self.reason, "would_block": self.would_block,
+            "decision_id": self.decision_id, "policy_version": self.policy_version,
         }
 
 
@@ -160,7 +165,8 @@ def _match(patterns: List[str], text: str) -> str:
 
 
 def classify(tool_name: str, args: Optional[Dict[str, Any]] = None,
-             *, is_danger: bool = False, config: Optional[Dict[str, Any]] = None) -> RiskAssessment:
+             *, is_danger: bool = False, config: Optional[Dict[str, Any]] = None,
+             contract: Optional[Dict[str, Any]] = None) -> RiskAssessment:
     cfg = config or load_config()
     tool = str(tool_name or "")
     args = args or {}
@@ -186,6 +192,30 @@ def classify(tool_name: str, args: Optional[Dict[str, Any]] = None,
             reversible=bool(override.get("reversible", level <= 1)),
             reason=str(override.get("reason") or "配置覆盖"), command=cmd,
         )
+
+    # P3 工具契约优先：impact/reversible 由声明（或按 policy 既有规则推导的默认值）提供
+    if contract is None:
+        try:
+            from tool_center.registry_manager import get_tool_contract
+            contract = get_tool_contract(tool)
+        except Exception:
+            contract = None
+    if isinstance(contract, dict) and contract.get("impact"):
+        impact = str(contract.get("impact") or "")
+        rev = bool(contract.get("reversible", True))
+        if impact == "read":
+            return RiskAssessment(tool, 0, "L0 只读", True, "工具契约：只读", cmd)
+        if impact == "destructive":
+            return RiskAssessment(tool, 2, "L2 不可逆", rev,
+                                  "工具契约：破坏性操作", cmd)
+        if impact == "write":
+            if rev:
+                return RiskAssessment(tool, 1, "L1 可逆写", True, "工具契约：可逆写操作", cmd)
+            return RiskAssessment(tool, 2, "L2 不可逆", False, "工具契约：不可逆写操作", cmd)
+        if impact == "external":
+            if rev:
+                return RiskAssessment(tool, 1, "L1 外部调用", True, "工具契约：外部调用（可逆）", cmd)
+            return RiskAssessment(tool, 2, "L2 不可逆", False, "工具契约：外部调用（不可逆）", cmd)
 
     if is_danger or tool in DANGER_TOOLS:
         return RiskAssessment(tool, 2, "L2 不可逆", False, "工具声明/登记为高危", cmd)
@@ -226,21 +256,27 @@ def evaluate_tool_call(tool_name: str, args: Optional[Dict[str, Any]] = None,
         tool=assessment.tool, level=assessment.level, label=assessment.label,
         mode=mode, blocked=blocked, warning=warning, reason=reason,
         would_block=(mode in ("audit", "shadow") and assessment.level >= block_level),
+        decision_id="dec-" + uuid.uuid4().hex[:12],
+        policy_version=cfg.get("version", DEFAULT_CONFIG["version"]),
     )
     if decision.would_block and mode == "shadow":
-        logger.warning("[butler.policy][shadow] %s L%d %s sender=%s | %s | WOULD_BLOCK",
+        logger.warning("[butler.policy][shadow] %s L%d %s sender=%s | %s | WOULD_BLOCK | %s v%s",
                        assessment.tool, assessment.level, assessment.label,
-                       sender_id or "-", assessment.reason)
+                       sender_id or "-", assessment.reason,
+                       decision.decision_id, decision.policy_version)
     elif mode in ("audit", "enforce") and assessment.level >= warn_level:
-        logger.warning("[butler.policy][%s] %s L%d %s sender=%s | %s",
+        logger.warning("[butler.policy][%s] %s L%d %s sender=%s | %s | %s v%s",
                        mode, assessment.tool, assessment.level, assessment.label,
-                       sender_id or "-", assessment.reason)
+                       sender_id or "-", assessment.reason,
+                       decision.decision_id, decision.policy_version)
     elif assessment.level >= 2:
         # shadow 下的普通 L2 只留痕，不制造告警噪音
-        logger.info("[butler.policy][shadow] %s L%d %s sender=%s | %s",
+        logger.info("[butler.policy][shadow] %s L%d %s sender=%s | %s | %s v%s",
                     assessment.tool, assessment.level, assessment.label,
-                    sender_id or "-", assessment.reason)
+                    sender_id or "-", assessment.reason,
+                    decision.decision_id, decision.policy_version)
     else:
-        logger.debug("[butler.policy][%s] %s L%d %s", mode, assessment.tool,
-                     assessment.level, assessment.label)
+        logger.debug("[butler.policy][%s] %s L%d %s | %s v%s", mode, assessment.tool,
+                     assessment.level, assessment.label,
+                     decision.decision_id, decision.policy_version)
     return decision

@@ -1,0 +1,7 @@
+{
+  "ENGINE_MODE": "off",
+  "ENGINE_ON_MODELS": "",
+  "ENGINE_ON_PREFIXES": "",
+  "ENGINE_REQUEST_TIMEOUT": 180,
+  "ENGINE_SERVICE_URL": "http://127.0.0.1:8091"
+}

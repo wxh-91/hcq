@@ -1,30 +1,30 @@
 # HCQ-Core
 
-单用户办公助理后端。`dz.py` 单进程入口，8082 本地 HTTP 接口 + 自研 AUP 工具协议 + 动态插件；**不接任何第三方聊天通道**，消息与文件全部走自家端口。
+单用户办公助理后端。`dz.py` 单进程入口，18082 本地 HTTP 接口 + 自研 AUP 工具协议 + 动态插件；**不接任何第三方聊天通道**，消息与文件全部走自家端口。
 
 ## 运行坐标
 
 | 组件 | 端口 | 入口 |
 |---|---|---|
-| 后端（HTTP + 调度器） | 8082 | `dz.py`（经 `ops/start_backend.sh` 包装） |
+| 后端（HTTP + 调度器） | 18082 | `dz.py`（经 `ops/start_backend.sh` 包装） |
 | 业务网关 | 8083 | `ops/start_gateway.sh`（独立工程 `wsl-gateway`） |
 | 监控 / 健康聚合 | 8085 / 8086 | `ops/start_monitor.sh` |
 | Android bridge | 8099 | `android_bridge/server.py`（WSL 侧调 Windows `adb.exe`） |
 | Web 工作台 | 3080 | Windows 侧 `start_dsh.ps1` |
 
-8082 对外路由：`POST /api/test_chat`（测试沙盒，只返回不发送）、`POST /api/model_chat`（模型直达，别名 `/api/strategy_chat`）、`POST /api/admin_command`（内部令牌 + admin 白名单）、`GET /api/pending_messages`、`GET /api/debug/state`。
+18082 对外路由：`POST /api/test_chat`（测试沙盒，只返回不发送）、`POST /api/model_chat`（模型直达，别名 `/api/strategy_chat`）、`POST /api/admin_command`（内部令牌 + admin 白名单）、`GET /api/pending_messages`、`GET /api/debug/state`。
 
 ## 快速开始
 
 1. 依赖：项目虚拟环境 `venv310`，`pip install -r requirements.txt`。
-2. 配置：复制 `.env.example` 为 `.env`，复制 `models.json.example` 为 `models.json` 并填值。
+2. 配置：复制 `.env.example` 为 `.env`，复制 `models.example.yaml` 为 `models.yaml` 并填值（含 API 密钥，权限 0600，禁止入库）。
 3. 启动后端：`bash ops/start_backend.sh`（日志追加到 `dz.log`）。
-4. 四端口一起拉起：`wsl -d Ubuntu -u root -- bash /home/wxh/robot/hcq_dev.sh`。
+4. 四端口一起拉起：以 `wxh` 直接运行 `bash /home/wxh/robot/hcq.sh`（唯一启动器；不要用 root 启动，否则新生成的日志/数据库/缓存会归 root 所有；需要系统级权限时用免密 `sudo`）。
 5. Windows 全量编排：`start_all.ps1`，调用 `ops/start_*.sh` 与 `start_dsh.ps1`。
 
 ## 结构
 
-- 根目录职责：编号文档 `14_根目录结构说明.md`（文档已迁至 `D:\项目\HCQ文档`）。
+- 根目录职责：编号文档 `14_根目录结构说明.md`（编号文档不随仓库发布，按 00–14 维护）。
 - 机器可读全量清单：`XMKJ.txt`（`XMKJ` 指令由 `admin.py` 读取）。
 - 历史备份：`backups/`，不参与运行。
 
@@ -39,8 +39,8 @@
 
 ## 文档
 
-编号文档统一放在 `D:\项目\HCQ文档`，连续编号 00–14：`00` 元规范与索引 · `01` 定位与链路 · `02` 主引擎 · `03` 编排 · `04` 记忆 · `05` AUP 协议 · `06` 权限审计 · `07` 插件契约 · `08` 配置 · `09` 生产坐标 · `10` 插件生态 · `11` 排障 · `12` 插件开发 · `13` 插件功能 · `14` 根目录结构。本仓库不再保留 `docs/`。
+编号文档不随仓库发布，按连续编号 00–14 维护：`00` 元规范与索引 · `01` 定位与链路 · `02` 主引擎 · `03` 编排 · `04` 记忆 · `05` AUP 协议 · `06` 权限审计 · `07` 插件契约 · `08` 配置 · `09` 生产坐标 · `10` 插件生态 · `11` 排障 · `12` 插件开发 · `13` 插件功能 · `14` 根目录结构。本仓库不保留 `docs/`。
 
 ## 许可证
 
-见 `LICENSE`。
+本项目采用 **MIT No Cloud License**（MIT + 禁止云托管条款）：允许本地/内部使用、修改和分发，但不得将本软件或其衍生作品用于向第三方提供云托管服务（包括 SaaS、PaaS、FaaS、托管 Agent 等）。完整条款见 `LICENSE`。

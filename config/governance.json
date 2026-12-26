@@ -1,0 +1,144 @@
+{
+  "contract_gate": {
+    "enabled": true,
+    "mode": "enforce",
+    "legacy_baseline": true,
+    "low_risk_incomplete": "warn",
+    "high_risk_incomplete": "deny",
+    "declared_behavior_mismatch": "deny_quarantine"
+  },
+  "identity": {
+    "mode": "enforce",
+    "loopback_trusted": true,
+    "forwarded_requires_internal_token": true,
+    "audit_log": "workspace/identity_audit.jsonl"
+  },
+  "platform_commitment": {
+    "level": "single_user_production_with_controlled_inner_extensions",
+    "multi_tenant": false,
+    "marketplace": false,
+    "billing": false,
+    "platform_shell": false,
+    "external_untrusted_plugins_in_production": false,
+    "platform_production_ready": false,
+    "single_user_claim_requires_e2e_evidence": true
+  },
+  "slo": {
+    "enabled": true,
+    "window": 300,
+    "min_samples": 20,
+    "tool_success_rate_min": 0.9,
+    "p95_latency_ms_max": 30000,
+    "gate_deny_rate_max": 0.25,
+    "alert_cooldown_seconds": 300
+  },
+  "skills": {
+    "api_version": "1.0",
+    "default_mode": "advisory",
+    "binding_requires_human_approval": true,
+    "candidate_cannot_self_promote": true
+  },
+  "e2e_gate": {
+    "enabled": true,
+    "scope": "release_only",
+    "min_passed_runs": 3,
+    "required_targets": [
+      "gateway:governance",
+      "gateway:model_chat"
+    ],
+    "require_real_process": true,
+    "require_gateway": true,
+    "require_model_api": true,
+    "note": "真实端到端证据是发布门禁，不是运行时持续承诺；发布时重新取得真实证据"
+  },
+  "legacy_adapter_policy": {
+    "allowed": true,
+    "scope": [
+      "backend_plugin_package_manifest"
+    ],
+    "exit_condition": "新包级 manifest 适配器准备完成后替换 legacy_adapter",
+    "tolerance_boundary": "旧兼容适配器出现问题并影响项目推进进度时，不再允许其继续存在",
+    "no_deadline": true,
+    "no_review_signal": true,
+    "do_not_default_to_permanent": true
+  },
+  "extension_admission": {
+    "hard_conditions": [
+      "trusted",
+      "active",
+      "grayscale",
+      "rollback",
+      "emergency_stop",
+      "e2e_verified"
+    ],
+    "gray_rollback_emergency_stop_required": true,
+    "no_e2e_no_production_promise": true,
+    "legacy_adapter_requires_exit_condition": true
+  },
+  "current_mode": "single_user",
+  "operating_modes": {
+    "single_user": {
+      "priority": "capability_ceiling",
+      "security": "non_negotiable_baseline",
+      "recoverability": "required_constraint",
+      "auditability": "required_constraint",
+      "principle": "以能力上限为首要目标，安全作为不可突破底线，不以安全上限压制能力上限"
+    },
+    "multi_user": {
+      "priority": "security_boundary",
+      "capability": "under_security",
+      "principle": "以安全边界为首要目标，在安全前提下提升能力，尽量满足用户需求"
+    }
+  },
+  "truthful_disclosure": {
+    "rule": "未通过生产准入但仍在单用户运行面的扩展，明确披露为“运行中、未获生产准入”",
+    "do_not_equate_runtime_presence_with_production_promise": true,
+    "do_not_substitute_catalog_or_test_pass_for_admission_evidence": true
+  },
+  "endpoint_modes": {
+    "mobile": {
+      "surface_tag": "local",
+      "mode": "single_user",
+      "default_identity": "admin_self"
+    },
+    "pc": {
+      "surface_tag": "local",
+      "mode": "single_user",
+      "default_identity": "admin_self"
+    },
+    "qq_private": {
+      "surface_tag": "private",
+      "mode": "multi_user",
+      "identity": "qq_number",
+      "note": "私聊底座走多用户模式，颗粒化细分；因私聊用于工作，可在安全边界内下放更多工具"
+    },
+    "qq_group": {
+      "surface_tag": "group",
+      "mode": "multi_user",
+      "identity": "qq_number",
+      "priority": "security_boundary",
+      "note": "群聊默认多用户模式；群角色不自动带来管理员权限"
+    }
+  },
+  "three_layer_classification": {
+    "system_governance": [
+      "对外承诺",
+      "权限",
+      "数据边界",
+      "隔离",
+      "审批",
+      "披露",
+      "准入"
+    ],
+    "agent_behavior_reminder": [
+      "调用偏好",
+      "资源使用倾向",
+      "价值判断"
+    ],
+    "user_personal_agreement": [
+      "个人角色",
+      "偏好",
+      "额度设定"
+    ]
+  }
+}

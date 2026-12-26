@@ -3,48 +3,15 @@ import os
 import threading
 import logging
 import sqlite3
+import hashlib
+import uuid
 from datetime import datetime
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from cl import MEMORY_FILE, DEFAULT_ADMIN
 
-# ==================== 长期记忆生命周期参数 ====================
-DECAY_HALF_LIFE_DAYS = 30.0    # confidence 半衰期（天）
-DORMANT_THRESHOLD = 0.3        # 低于此值进入休眠
-FORGET_THRESHOLD = 0.1         # 低于此值进入 fading（待清除）
-CLEANUP_GRACE_DAYS = 7         # fading 保持天数，之后物理删除
-ACCESS_BOOST = 0.2             # 每次命中时的 confidence 增量
-INITIAL_CONFIDENCE = 0.8       # 新记忆初始 confidence
-MAX_CONFIDENCE = 1.0
-
-
-@dataclass
-class MemoryRecord:
-    """长期记忆的结构化记录"""
-    content: str
-    created_at: str
-    last_accessed_at: str
-    access_count: int = 0
-    confidence: float = INITIAL_CONFIDENCE
-    status: str = "active"      # active / dormant / fading
-
-    def to_dict(self) -> dict:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, d: dict) -> "MemoryRecord":
-        return cls(**d)
-
-    @classmethod
-    def from_legacy(cls, content: str, now: str) -> "MemoryRecord":
-        """旧格式（纯字符串）迁移"""
-        return cls(
-            content=content,
-            created_at=now,
-            last_accessed_at=now,
-            access_count=0,
-            confidence=INITIAL_CONFIDENCE,
-            status="active",
-        )
+from memory_record import (
+    DECAY_HALF_LIFE_DAYS, DORMANT_THRESHOLD, FORGET_THRESHOLD, CLEANUP_GRACE_DAYS, ACCESS_BOOST, INITIAL_CONFIDENCE, MAX_CONFIDENCE, MemoryRecord,
+)
 
 logger = logging.getLogger(__name__)
 from config_center import get_config
@@ -162,10 +129,18 @@ class Memory:
                 result.append(MemoryRecord.from_legacy(item, now).to_dict())
             elif isinstance(item, dict) and "content" in item:
                 item.setdefault("created_at", now)
-                item.setdefault("last_accessed_at", now)
+                item.setdefault("last_accessed_at", item["created_at"])
                 item.setdefault("access_count", 0)
                 item.setdefault("confidence", INITIAL_CONFIDENCE)
                 item.setdefault("status", "active")
+                item.setdefault("kind", "fact")
+                item.setdefault("source", "legacy")
+                item.setdefault("updated_at", item["created_at"])
+                item.setdefault("supersedes", "")
+                if not item.get("id"):
+                    item["id"] = "m_" + hashlib.sha1(
+                        (str(item["content"]) + "|" + str(item["created_at"])).encode("utf-8")
+                    ).hexdigest()[:16]
                 result.append(item)
         return result
 
@@ -173,6 +148,8 @@ class Memory:
         """对每条记录应用指数时间衰减，并更新 status"""
         now = datetime.now()
         for r in records:
+            if r.get("status") == "superseded":
+                continue
             try:
                 last = datetime.fromisoformat(r["last_accessed_at"])
             except (ValueError, TypeError, KeyError):
@@ -206,27 +183,134 @@ class Memory:
         return kept
 
     # ========== 长期记忆相关 ==========
-    def add_memory(self, memory_text: str) -> str:
-        """新增一条记忆。不再 FIFO 淘汰，由生命周期管理存留。"""
+    def add_memory(self, memory_text: str, kind: str = "fact",
+                   source: str = "manual", supersedes: str = "",
+                   state_text: str = "", tags=None, importance: float = 0.5,
+                   fingerprint: str = "", meta=None) -> str:
+        """新增或更新长期记忆；显式取代旧条时保留旧条，不做静默覆盖。
+
+        统一汇入层会传入 state_text/tags/importance/fingerprint；旧的直接调用
+        方式保持兼容，缺省字段使用默认值。
+        """
+        text = str(memory_text or "").strip()
+        if not text:
+            raise ValueError("记忆内容不能为空")
+        kind = str(kind or "fact").strip().lower()
+        if kind not in {"fact", "preference", "sop", "lesson", "event", "state"}:
+            raise ValueError("未知记忆类型: " + kind)
+        state_text = str(state_text or "").strip()
+        tags = list(tags or [])
+        try:
+            importance = max(0.0, min(1.0, float(importance)))
+        except Exception:
+            importance = 0.5
+        meta_dict = dict(meta or {})
+        raw_archive_id = str(meta_dict.get("raw_archive_id") or "").strip()
+        if raw_archive_id:
+            raw_ids = list(meta_dict.get("raw_archive_ids") or [])
+            if raw_archive_id not in raw_ids:
+                raw_ids.append(raw_archive_id)
+            meta_dict["raw_archive_ids"] = raw_ids
         raw = self.get('memories', [])
         records = self._migrate_memories(raw)
         records = self._apply_decay(records)
         records = self._cleanup_forgotten(records)
         now = self._now_str()
+        normalized = " ".join(text.split())
+        incoming_fp = str(fingerprint or "").strip()
+        try:
+            from memory_unify import fingerprint as _fp_fn, semantic_key, similarity_metrics
+            if not incoming_fp:
+                incoming_fp = _fp_fn(normalized)
+        except Exception:
+            _fp_fn = semantic_key = similarity_metrics = None
+
+        # 完全相同或高度相近的有效记忆只刷新/合并，不制造重复条目。
+        if not supersedes:
+            for r in records:
+                if r.get("status") == "superseded":
+                    continue
+                old_content = " ".join(str(r.get("content") or "").split())
+                exact = old_content == normalized
+                same = exact
+                jaccard = containment = 0.0
+                if not same and semantic_key is not None:
+                    try:
+                        if semantic_key(old_content) == semantic_key(normalized):
+                            same = True
+                        else:
+                            jaccard, containment = similarity_metrics(old_content, normalized)
+                            shorter = min(len(old_content), len(normalized))
+                            longer = max(len(old_content), len(normalized))
+                            same = (jaccard >= 0.72 or
+                                    (containment >= 0.90 and longer and (longer - shorter) / longer <= 0.25))
+                    except Exception:
+                        same = False
+                if same:
+                    r.update({
+                        "kind": kind, "source": str(source or "manual"),
+                        "updated_at": now, "last_accessed_at": now,
+                        "status": "active", "confidence": INITIAL_CONFIDENCE,
+                        "state_text": state_text or str(r.get("state_text") or ""),
+                        "tags": sorted(set(list(r.get("tags") or []) + tags)),
+                        "importance": max(float(r.get("importance") or 0.5), importance),
+                        "fingerprint": incoming_fp or str(r.get("fingerprint") or ""),
+                    })
+                    if meta_dict:
+                        merged_meta = dict(r.get("meta") or {})
+                        old_ids = list(merged_meta.get("raw_archive_ids") or [])
+                        legacy_id = str(merged_meta.get("raw_archive_id") or "").strip()
+                        if legacy_id and legacy_id not in old_ids:
+                            old_ids.append(legacy_id)
+                        for aid in meta_dict.get("raw_archive_ids") or []:
+                            if aid and aid not in old_ids:
+                                old_ids.append(aid)
+                        merged_meta.update(meta_dict)
+                        if old_ids:
+                            merged_meta["raw_archive_ids"] = old_ids
+                        r["meta"] = merged_meta
+                    self.set('memories', records)
+                    return (f"已更新记忆：{old_content}（id={r.get('id', '')}）" if exact
+                            else f"已合并记忆：{old_content}（id={r.get('id', '')}）")
+
+        if supersedes:
+            old = next((r for r in records if r.get("id") == supersedes), None)
+            if old is None:
+                raise ValueError("要被取代的记忆不存在: " + supersedes)
+            if old.get("status") == "superseded":
+                raise ValueError("该记忆已被取代: " + supersedes)
+            old["status"] = "superseded"
+            old["updated_at"] = now
+
+        record_id = "m_" + uuid.uuid4().hex[:16]
         records.append(MemoryRecord(
-            content=memory_text,
+            content=text,
             created_at=now,
             last_accessed_at=now,
+            id=record_id,
+            kind=kind,
+            source=str(source or "manual"),
+            updated_at=now,
+            supersedes=supersedes,
+            state_text=state_text,
+            tags=tags,
+            importance=importance,
+            fingerprint=incoming_fp,
+            meta=meta_dict,
         ).to_dict())
-        # 中央控制台：长期记忆上限截断（保留最近 N 条）
+        # 上限只约束未取代记录；被取代的历史链始终保留。
         _max_records = get_config("MAX_MEMORY_RECORDS", 100)
-        if len(records) > _max_records:
-            records = records[-_max_records:]
+        current = [r for r in records if r.get("status") != "superseded"]
+        excess = max(0, len(current) - _max_records)
+        if excess:
+            remove_ids = {id(r) for r in current[:excess]}
+            records = [r for r in records if id(r) not in remove_ids]
         self.set('memories', records)
-        return f"已记住：{memory_text}"
+        return f"已记住：{text}（id={record_id}）"
 
-    def search_memories(self, query: str) -> list[str]:
-        """关键词匹配，返回命中的记忆内容。命中时强化（access_count+1, confidence+0.2）。"""
+    def search_memory_records(self, query: str, kinds=None,
+                              include_superseded: bool = False) -> list[dict]:
+        """按关键词召回结构化记录；默认排除已被取代的旧结论。"""
         raw = self.get('memories', [])
         if not raw:
             return []
@@ -241,31 +325,87 @@ class Memory:
             self.set('memories', records)
             return []
 
+        allowed = {str(k) for k in kinds} if kinds else None
         now_str = self._now_str()
         matched = []
+        scored = []
         for r in records:
-            content = r.get("content", "")
-            for kw in keywords:
-                if kw in content:
-                    # 强化
-                    r["access_count"] = r.get("access_count", 0) + 1
-                    r["last_accessed_at"] = now_str
-                    r["confidence"] = min(
-                        MAX_CONFIDENCE,
-                        r.get("confidence", INITIAL_CONFIDENCE) + ACCESS_BOOST
-                    )
-                    if r.get("status") in ("dormant", "fading"):
-                        r["status"] = "active"
-                    matched.append(r)
-                    break
+            if not include_superseded and r.get("status") == "superseded":
+                continue
+            if allowed is not None and r.get("kind") not in allowed:
+                continue
+            content = str(r.get("content", "") or "")
+            state_text = str(r.get("state_text", "") or "")
+            haystack = content + " " + state_text
+            keyword_hit = any(kw in haystack for kw in keywords)
+            semantic_score = 0.0
+            if not keyword_hit:
+                try:
+                    from memory_unify import similarity_metrics
+                    jaccard, containment = similarity_metrics(query, haystack)
+                    if containment >= 0.25 and jaccard >= 0.02:
+                        semantic_score = 0.5 + containment
+                    elif jaccard >= 0.08:
+                        semantic_score = jaccard
+                except Exception:
+                    semantic_score = 0.0
+            if not keyword_hit and semantic_score <= 0.0:
+                continue
+            if r.get("status") != "superseded":
+                r["access_count"] = r.get("access_count", 0) + 1
+                r["last_accessed_at"] = now_str
+                r["confidence"] = min(
+                    MAX_CONFIDENCE,
+                    r.get("confidence", INITIAL_CONFIDENCE) + ACCESS_BOOST
+                )
+                if r.get("status") in ("dormant", "fading"):
+                    r["status"] = "active"
+            matched.append(r)
+            scored.append((1.0 if keyword_hit else semantic_score, r))
 
         self.set('memories', records)
-        # 遗忘曲线排序：confidence 降序，同分按 access_count 降序（权重最高者最先进入 AI 视野）
-        matched.sort(
-            key=lambda r: (r.get("confidence", 0.0), r.get("access_count", 0)),
+        if scored:
+            scored.sort(
+                key=lambda item: (item[0], item[1].get("confidence", 0.0),
+                                   item[1].get("importance", 0.5),
+                                   item[1].get("access_count", 0)),
+                reverse=True,
+            )
+            matched = [r for _, r in scored]
+        return matched
+
+    def search_memories(self, query: str, kinds=None,
+                        include_superseded: bool = False) -> list[str]:
+        """兼容旧调用：返回正文；需要 id/类型时用 search_memory_records。"""
+        return [r.get("content", "") for r in self.search_memory_records(
+            query, kinds=kinds, include_superseded=include_superseded,
+        )]
+
+    def get_current_states(self, limit: int = 8) -> list[str]:
+        """返回统一记忆中的当前现状（人格/经历叙事的归一结果）。"""
+        raw = self.get('memories', [])
+        if not raw:
+            return []
+        records = self._cleanup_forgotten(self._apply_decay(self._migrate_memories(raw)))
+        states = [
+            r for r in records
+            if r.get("status") not in ("superseded", "fading")
+            and (r.get("state_text") or r.get("kind") == "state")
+        ]
+        states.sort(
+            key=lambda r: (float(r.get("importance") or 0.5),
+                           float(r.get("confidence") or 0.0),
+                           int(r.get("access_count") or 0)),
             reverse=True,
         )
-        return [r.get("content", "") for r in matched]
+        out = []
+        for r in states:
+            text = str(r.get("state_text") or r.get("content") or "").strip()
+            if text and text not in out:
+                out.append(text)
+            if len(out) >= max(1, int(limit or 8)):
+                break
+        return out
 
     def forget_memory(self, keyword: str) -> str:
         """删除包含关键词的记忆（模糊匹配）"""
@@ -280,104 +420,6 @@ class Memory:
         self.set('memories', new_records)
         return f"已删除包含「{keyword}」的记忆"
 
-class KnowledgeDB:
-    _instance = None
-    _db_path = "knowledge.db"
-
-    def __new__(cls):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._init_db()
-        return cls._instance
-
-    def _init_db(self):
-        """初始化数据库，创建三张表"""
-        with sqlite3.connect(self._db_path) as conn:
-            cursor = conn.cursor()
-
-            # 表1：用户偏好
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS user_preferences (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    key TEXT UNIQUE NOT NULL,
-                    value TEXT NOT NULL,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            ''')
-
-            # 表2：解决方案历史
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS solution_history (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    problem TEXT NOT NULL,
-                    solution TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            ''')
-
-            # 表3：对话摘要
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS conversation_summary (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    session_id TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            ''')
-            conn.commit()
-            logger.info("知识库数据库初始化完成")
-
-    def upsert_preference(self, key: str, value: str) -> None:
-        """插入或更新用户偏好"""
-        with sqlite3.connect(self._db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute('''
-                INSERT INTO user_preferences (key, value, updated_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
-            ''', (key, value))
-            conn.commit()
-
-    def get_preference(self, key: str) -> str | None:
-        """获取用户偏好"""
-        with sqlite3.connect(self._db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute('SELECT value FROM user_preferences WHERE key = ?', (key,))
-            row = cursor.fetchone()
-            return row[0] if row else None
-
-    def add_solution(self, problem: str, solution: str) -> None:
-        """添加解决方案"""
-        with sqlite3.connect(self._db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute('''
-                INSERT INTO solution_history (problem, solution, created_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-            ''', (problem, solution))
-            conn.commit()
-
-    def search_solutions(self, keyword: str, limit: int = 5) -> list[dict]:
-        """搜索历史解决方案（关键词匹配）"""
-        with sqlite3.connect(self._db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute('''
-                SELECT problem, solution, created_at
-                FROM solution_history
-                WHERE problem LIKE ? OR solution LIKE ?
-                ORDER BY created_at DESC
-                LIMIT ?
-            ''', (f'%{keyword}%', f'%{keyword}%', limit))
-            rows = cursor.fetchall()
-            return [{"problem": r[0], "solution": r[1], "created_at": r[2]} for r in rows]
-
-    def save_conversation_summary(self, session_id: str, summary: str) -> None:
-        """保存对话摘要"""
-        with sqlite3.connect(self._db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute('''
-                INSERT INTO conversation_summary (session_id, summary, created_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-            ''', (session_id, summary))
-            conn.commit()
+from knowledge_db import KnowledgeDB
 
 knowledge_db = KnowledgeDB()

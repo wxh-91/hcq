@@ -80,3 +80,27 @@ workspace/engine/*.pid
 workspace/engine/checkpoints.db*
 workspace/android_bridge/pending.json
 workspace/android_bridge/shots/
+
+# === 模型配置（含密钥，唯一可编辑源；禁止入库，2026-12-26）===
+models.yaml
+models.yml
+
+# === 本地运行态与个人配置（禁止入库，2026-12-26 开源清理）===
+config/memory_bridge.json
+config/qq_bridge.json
+workspace/channel_stats.json
+workspace/exports/
+workspace/governance/
+workspace/improvements/
+workspace/memory_approvals/
+workspace/napcat/
+workspace/qq_bridge/
+workspace/snapshots/
+workspace/traces/
+workspace/engine/shadow_report.json
+workspace/engine/hcq_restart_detached.sh
+workspace/plugins/qq_chat_export.json
+workspace/plugins/qq_chat_export_state.json
+tests/eval/last_report.json
+red_team_sandbox/proposals/
+red_team_sandbox/patches/

@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "enabled": true,
+  "model": "gpt-6.3-astra",
+  "event": {
+    "enabled": true,
+    "window_calls": 20,
+    "min_failures": 3,
+    "failure_rate_threshold": 0.2,
+    "baseline_min_calls": 10,
+    "ewma_alpha": 0.3,
+    "ewma_delta_threshold": 0.15,
+    "zscore_threshold": 2.5,
+    "event_check_seconds": 15
+  },
+  "timer": {
+    "enabled": true,
+    "interval_days": 4
+  },
+  "cooldown_minutes": 720,
+  "top_k": 3,
+  "budget": {
+    "max_model_calls_per_cycle": 2,
+    "max_credit_per_cycle": 0.1,
+    "estimated_credits_per_call": 0.03,
+    "currency": "USD"
+  },
+  "observation": {
+    "window_days": 7,
+    "min_calls": 20,
+    "worse_pct": 10.0
+  },
+  "skip_statuses": [
+    "pending_approval",
+    "custom_feedback",
+    "applied"
+  ],
+  "review_after_days": 14,
+  "approval": {
+    "allow_requires_confirm": true
+  },
+  "_comment": "P9 改进闭环自动化配置：所有阈值/冷却/预算/模型均在此配置，不按具体工具或错误码硬编码；模型经 models.json 的键名切换。预算按每次自动周期（run）计算，credits 优先取模型返回的 usage.credit/original_credit，没有则用 estimated_credits_per_call 估算。"
+}

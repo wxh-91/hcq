@@ -1,0 +1,28 @@
+{
+  "api_version": "1.0",
+  "id": "windows-browser-screenshot",
+  "version": "1.0.0",
+  "title": "Windows 宿主浏览器截图规范",
+  "summary": "在 WSL 环境需要网页截图时，优先使用 Windows 宿主 Edge 无头模式并把截图落到 Windows 路径。",
+  "mode": "advisory",
+  "status": "active",
+  "owner": "hcq-core",
+  "scope": {
+    "capabilities": ["tool:execute_shell", "tool:read_file"],
+    "keywords": ["网页截图", "浏览器截图", "msedge", "headless", "页面快照"]
+  },
+  "principles": [
+    "不要在 WSL 内临时安装浏览器；优先使用宿主已安装的 Edge。",
+    "截图输出路径使用 Windows 可写路径，执行后在 WSL 侧核对文件存在。"
+  ],
+  "steps": [
+    "确认目标 URL 与输出路径。",
+    "使用宿主 Edge --headless=new --screenshot 生成截图。",
+    "检查文件存在、大小非零，再把路径交给交付步骤。"
+  ],
+  "acceptance": ["截图文件真实存在且非空，尺寸/内容与目标页面一致。"],
+  "failure_branches": ["Edge 不可用或截图失败时，返回实际错误并改用已授权的其他浏览器能力，不伪造截图。"],
+  "compatibility": {"skill_api": ">=1.0,<2.0"},
+  "source": {"type": "migrated_legacy_knowledge", "ref": "knowledge.db:skill_base:4"},
+  "tags": ["screenshot", "windows", "advisory"]
+}

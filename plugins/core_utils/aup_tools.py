@@ -21,6 +21,10 @@ HARD_TIMEOUT_SEC = 30.0   # 死超时：无论调用方传多少，单条命令�
 import sys
 
 from aup_core import AUPError, AUPResult, aup_tool
+try:
+    from task_scope import task_env
+except Exception:  # 独立运行/未接入任务作用域时保持原环境
+    task_env = lambda: None
 
 _CMD_SCHEMA = {
     "required": ["cmd"],
@@ -64,6 +68,7 @@ async def _run_via_subprocess_shell(cmd: str, timeout_sec: float) -> tuple:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
+        env=task_env(),
     )
     try:
         stdout, stderr = await asyncio.wait_for(
@@ -85,6 +90,7 @@ async def _run_via_subprocess_exec(cmd: str, timeout_sec: float) -> tuple:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
+        env=task_env(),
     )
     try:
         stdout, stderr = await asyncio.wait_for(
@@ -100,7 +106,7 @@ def _run_via_subprocess_run(cmd: str, timeout_sec: float) -> tuple:
     """降级通道 3：同步执行兜底；超时杀整个进程组，不能只杀 sh。"""
     proc = subprocess.Popen(
         cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, start_new_session=True,
+        text=True, start_new_session=True, env=task_env(),
     )
     try:
         out, err = proc.communicate(timeout=timeout_sec)

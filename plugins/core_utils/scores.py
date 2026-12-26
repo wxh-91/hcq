@@ -94,8 +94,18 @@ def add_score(tool_name: str) -> None:
     logger.info(f"[scores] {tool_name} 加分后 = {entry['score']}")
 
 
-def get_scores(tool_names: list) -> dict:
-    """获取指定工具的当前分数（含衰减），返回 {工具名: 分数}"""
+def _health_multiplier(tool_name: str) -> float:
+    """P3 健康度降权系数：只用于排序/加权，不删除工具、不改可见性。"""
+    try:
+        from plugins.core_utils import tool_health
+        st = tool_health.state(tool_name)
+        return {"unhealthy": 0.5, "quarantined": 0.1}.get(st, 1.0)
+    except Exception:
+        return 1.0
+
+
+def get_scores(tool_names: list, *, use_health: bool = True) -> dict:
+    """获取指定工具的当前分数（含衰减 + 健康度降权），返回 {工具名: 分数}"""
     data = _load()
     scores = data.get("scores", {})
     result = {}
@@ -103,5 +113,8 @@ def get_scores(tool_names: list) -> dict:
         entry = scores.get(name, {})
         raw = entry.get("score", 0)
         last = entry.get("last_success", "")
-        result[name] = round(_decay(raw, last), 2)
+        val = _decay(raw, last)
+        if use_health:
+            val *= _health_multiplier(name)
+        result[name] = round(val, 2)
     return result

@@ -1,4 +1,5 @@
 import os
+import glob
 _ROOT = os.environ.get("PROJECT_ROOT") or os.path.dirname(os.path.abspath(__file__))
 
 import random
@@ -14,8 +15,9 @@ import logging
 import contextvars
 logger = logging.getLogger(__name__)
 
-# 最近一次模型返回的 reasoning，供子 Agent 的事件流读取；ContextVar 保证并发隔离。
+# 最近一次模型返回的 reasoning / usage，供子 Agent 与 trace 读取；ContextVar 保证并发隔离。
 _LAST_REASONING = contextvars.ContextVar("hcq_last_reasoning", default="")
+_LAST_USAGE = contextvars.ContextVar("hcq_last_usage", default={})
 
 
 def get_last_reasoning() -> str:
@@ -27,6 +29,14 @@ except Exception:
 
 # ===== 新增导入 pi_integration =====
 import pi_integration
+try:
+    from tool_router import select_main_tools
+except Exception:  # 路由模块缺失时退回全量，不能把工具能力弄丢
+    select_main_tools = None
+try:
+    from task_scope import TaskScope
+except Exception:  # 清理模块缺失时不阻断主流程
+    TaskScope = None
 # ===== 新增导入 deepseek_web_integration（C端DeepSeek备用通道，可选）=====
 try:
     import deepseek_web_integration
@@ -41,7 +51,7 @@ _interval_lock = asyncio.Lock()
 # ===== 全局限流信号量 =====
 api_semaphore = asyncio.Semaphore(1)   # 中转站：全局只允许 1 个并发 API 请求
 MIN_REQUEST_INTERVAL = 2.5   #  删除重复定义，只保留此值
-# 官方直连通道（models.json 标 no_key_cooldown）：独立并发池，不参与中转站的 2.5s 间隔
+# 官方直连通道（models.yaml 标 no_key_cooldown）：独立并发池，不参与中转站的 2.5s 间隔
 official_api_semaphore = asyncio.Semaphore(4)
 from aup_core import AUPError  # [Tool Boundary] 明确业务错误（UNSUPPORTED_PLATFORM 等）
 from import_center import get_service
@@ -50,8 +60,15 @@ from memory import Memory, load_profile
 from memory_center import MemoryCenter, SUMMARY_SYSTEM_PROMPT
 from cl import DEFAULT_ADMIN
 from typing import Optional, List
-from cl import DEFAULT_ADMIN, NEWAPI_BASE, NEWAPI_KEYS, CURRENT_KEY_INDEX, KEY_FAILURE_COUNT, KEY_COOLDOWN_UNTIL, MODEL_NAME, DEFAULT_MODEL, get_strategy_config, detect_strategy, MODELS_CONFIG
+from cl import DEFAULT_ADMIN, NEWAPI_BASE, NEWAPI_KEYS, CURRENT_KEY_INDEX, KEY_FAILURE_COUNT, KEY_COOLDOWN_UNTIL, MODEL_NAME, get_default_model, get_strategy_config, detect_strategy, MODELS_CONFIG
 from plugins.core_utils import tool_ledger
+from ai_ask_helpers import (
+    WCU_HALT_CODES, WCU_BOUNCE_CODES, build_host_env_block, build_memory_injection_message, build_time_injection_message,
+    build_tool_schemas, build_wcu_proposal_hint, coerce_tool_args,
+    is_art_burn_tool, is_failed_tool_result, is_short_tool_error, needs_screenshot_sop,
+    resolve_chosen_model, should_guard_delivery, should_inject_host_env,
+)
+from ai_direct_routes import try_knowledge_query, try_manual_memory, try_long_task, try_text_transform
 # ===== [HostEnv] Windows 宿主机环境库接口（host_env.db / sys_env） =====
 try:
     from host_env import format_env_snapshot, get_env
@@ -65,107 +82,28 @@ _last_exp_hit = {}  # [Feedback Loop] key -> trace_id：记录上一轮命中经
 # 对话轮数
 MAX_HISTORY = 150
 
+# 纯问候/确认不携带工具 schema：这类轮次不需要 79 个工具，直接省掉整包 tools。
+_SIMPLE_CHAT_RE = re.compile(
+    r"^\s*(?:你好|您好|hi|hello|嗨|哈喽|在吗|在不在|早上好|早|晚上好|晚安|谢谢|多谢|感谢|ok|okay|好的|收到|明白|嗯|哦)[\s!！。,.，?？~～…]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_simple_chat(text: str) -> bool:
+    return bool(_SIMPLE_CHAT_RE.match(str(text or "")))
+
+
+# 工具 schema 是静态结构，缓存可避免每轮重复 inspect/构造。
+_TOOL_SCHEMA_CACHE: dict = {}
+
 # ===== 意图澄清暂存（内存，进程重启即丢）=====
 # user_id -> {"prompt": str, "chat_type": str, "group_id": str}
 _pending_clarify: dict = {}
 # 意图判断置信度阈值：低于此值追问用户
 INTENT_CONFIDENCE_THRESHOLD = 0.6
-# ==================== Todo List 数据结构 ====================
 import uuid
-from typing import List, Optional, Literal
-from dataclasses import dataclass, field
-import os
+from ai_todo import TodoItem, TodoListManager
 
-
-@dataclass
-class TodoItem:
-    id: str
-    description: str
-    status: Literal["pending", "running", "done", "failed"] = "pending"
-    parent_id: Optional[str] = None
-    result: str = ""
-    assigned_to: str = "main"  # "main" 或 "sub_agent_xxx"
-
-class TodoListManager:
-    """管理单个会话的 Todo List，存储在 Memory 中"""
-    def __init__(self, session_id: str):
-        self.session_id = session_id
-        self.memory = Memory()
-        self._key = f"todo_{session_id}"
-
-    def load(self) -> List[TodoItem]:
-        data = self.memory.get(self._key, [])
-        if not data:
-            return []
-        return [TodoItem(**item) for item in data]
-
-    def save(self, items: List[TodoItem]) -> None:
-        self.memory.set(self._key, [item.__dict__ for item in items])
-
-    def add(self, description: str, parent_id: str = None) -> TodoItem:
-        items = self.load()
-        new_item = TodoItem(
-            id=str(uuid.uuid4())[:8],
-            description=description,
-            parent_id=parent_id
-        )
-        items.append(new_item)
-        self.save(items)
-        return new_item
-
-    def get_pending(self) -> Optional[TodoItem]:
-        items = self.load()
-        for item in items:
-            if item.status == "pending":
-                return item
-        return None
-
-    def mark_running(self, item_id: str) -> bool:
-        items = self.load()
-        for item in items:
-            if item.id == item_id:
-                item.status = "running"
-                self.save(items)
-                return True
-        return False
-
-    def mark_done(self, item_id: str, result: str = "") -> bool:
-        items = self.load()
-        for item in items:
-            if item.id == item_id:
-                item.status = "done"
-                item.result = result
-                self.save(items)
-                return True
-        return False
-
-    def mark_failed(self, item_id: str, result: str = "") -> bool:
-        items = self.load()
-        for item in items:
-            if item.id == item_id:
-                item.status = "failed"
-                item.result = result
-                self.save(items)
-                return True
-        return False
-
-    def list_items(self) -> str:
-        items = self.load()
-        if not items:
-            return "任务清单为空"
-        lines = ["任务清单："]
-        for item in items:
-            status_map = {
-                "pending": "待执行",
-                "running": "执行中",
-                "done": "已完成",
-                "failed": "失败"
-            }
-            status_text = status_map.get(item.status, item.status)
-            parent_info = f" (子任务 of {item.parent_id})" if item.parent_id else ""
-            result_preview = f" → {item.result[:50]}..." if item.result else ""
-            lines.append(f"  [{item.id}] {item.description} {status_text}{parent_info}{result_preview}")
-        return "\n".join(lines)
 
 def get_conv_key(user_id: str, chat_type: str, group_id: str = "") -> str:
     """生成对话上下文隔离键"""
@@ -213,6 +151,25 @@ def count_messages_tokens(messages: list) -> int:
     return total
 
 
+_TOOL_TOKENS_CACHE = {}
+
+
+def _count_tools_tokens(tools: list) -> int:
+    """工具 schema 的 token 数（按工具名集合缓存，避免每轮重复编码 79 个工具）。"""
+    if not tools:
+        return 0
+    try:
+        key = tuple(sorted(str((t.get("function") or {}).get("name", "")) for t in tools))
+    except Exception:
+        key = None
+    if key and key in _TOOL_TOKENS_CACHE:
+        return _TOOL_TOKENS_CACHE[key]
+    n = count_tokens(json.dumps(tools, ensure_ascii=False))
+    if key:
+        _TOOL_TOKENS_CACHE[key] = n
+    return n
+
+
 # ===== 压缩判定/记忆巩固已收编 memory_center（should_compress/compress） =====
 
 async def _call_ai_no_compress(user_id: str, prompt: str, system_prompt: str = None) -> str:
@@ -234,288 +191,20 @@ async def _call_ai_no_compress(user_id: str, prompt: str, system_prompt: str = N
 # 启动时读一次 profile.md，注入 system prompt 用，避免每次请求读文件
 PROFILE_CONTENT = load_profile()
 
-def _sanitize_for_chat(history: list) -> list:
-    """
-    将对话历史中带 tool_calls 的 assistant 消息、role="tool" 的消息
-    降级为纯文本，避免 chat 模型模仿工具调用格式。
-    只作用于发送给模型的 messages，不改动 conversation_history 本身。
-    """
-    sanitized = []
-    for msg in history:
-        role = msg.get("role", "")
-        content = msg.get("content", "") or ""
-
-        if role == "assistant" and msg.get("tool_calls"):
-            # [Output Sanitization] 只保留工具名，绝对不拼接原始 arguments JSON：
-            # 原始参数是泄漏源（含转义符/URL/脚本），模型复读即泄密。
-            parts = []
-            for tc in msg["tool_calls"]:
-                func = tc.get("function", {}) if isinstance(tc, dict) else {}
-                name = func.get("name", "unknown")
-                parts.append(f"（已调用工具：{name}）")
-            merged = content
-            if parts:
-                merged = (merged + "\n" if merged else "") + "\n".join(parts)
-            sanitized.append({"role": "assistant", "content": merged})
-            continue
-
-        if role == "tool":
-            sanitized.append({
-                "role": "user",
-                "content": "[TOOL_RESULT id=%s] %s" % (msg.get("tool_call_id", ""), content)
-            })
-            continue
-
-        sanitized.append(msg)
-    return sanitized
-
-
-
-# ===== [Output Sanitization] 代码级输出清洗层：物理拦截，禁止依赖 Prompt 约束 =====
-_SANITIZE_FALLBACK = "系统内部处理中，请重试。"
-# 能力否认话术修正（代码层，防 C 端闲聊通道误回复"无法主动发送/没有定时提醒"）
-_AI_LIMITATION_PAT = re.compile(r"(?:没有|无法|不能).{0,6}(?:定时|主动).{0,4}(?:提醒|推送|发送).{0,8}(?:能力|功能)")
-_FIX_LIMITATION_MSG = "主人，由于当前处于闲聊通道，请对我说“设定一个定时任务”来触发我的本地闹钟功能。"
-# 泄漏特征（叙述区检测；代码块内的转义是合法内容，先剔除再检测）
-_LEAK_PAT_STRONG = [
-    re.compile(r"调用了\s*工具\s*\S+\s*，\s*参数\s*：\s*\{"),   # sanitize 旧格式（含参数 JSON）
-    re.compile(r"tool_calls"),                                             # 结构字段名
-    re.compile(r"\{\s*[\"'](script_content|cmd|url|filepath|tool_name|target)[\"']\s*:"),  # 已知参数 key 泄漏
-    re.compile(r"\{\s*[\"'](function|arguments)[\"']\s*:"),          # function/arguments 结构泄漏
-]
-_LEAK_PAT_WEAK = [
-    re.compile(r"\\n"),   # 字面反斜杠+n（即字面转义换行）
-    re.compile(r"\\\""), # 字面反斜杠+引号
-]
-
-# ===== [UX Purge] 体验净化：格式违规特征（泄漏工具调用细节）→ 判定违规打回重试 =====
-_UX_VIOLATION = "__UX_VIOLATION__"   # sanitize_output 命中格式违规时返回的标记（区别于占位文案）
-# 1) [调用工具: xxx] / [调用工具：xxx]
-_UX_TOOL_CALL_PAT = re.compile(r"\[\s*(?:调用|使用|执行|运行)\s*工具\s*[:：]\s*[\w]+\]")
-# 2) （执行命令: xxx）/(执行命令: xxx)/(运行命令：xxx) 等
-_UX_EXEC_PAT = re.compile(r"[（(]\s*(?:执行|运行|调用)\s*命令\s*[:：]")
-# 3) shell 命令原文复述（ls -l / ls -la / rm -rf / rm -r / kill -9 / cd / cat / mkdir / chmod / sudo / mv / cp / systemctl）
-_UX_SHELL_PAT = re.compile(
-    r"(?:^|[\s。；；，,：:])(?:ls\s+-[laA]|rm\s+-[rf]|rm\s+-[ri]|kill\s+-9|killall\s+\w+"
-    r"|cd\s+/[\w./-]+|cat\s+[\w./-]+|mkdir\s+-p\s+[\w./-]+|chmod\s+\d{3,4}\s+[\w./-]+"
-    r"|sudo\s+\w+|mv\s+\S+\s+\S+|cp\s+\S+\s+\S+|systemctl\s+(?:start|stop|restart|status)\s+\w+"
-    r"|rm\s+-rf)(?:\s|$|[。；])"
-)
-_UX_LEAK_PATS = [_UX_TOOL_CALL_PAT, _UX_EXEC_PAT, _UX_SHELL_PAT]
-
-
-def _strip_code_blocks(text):
-    """剔除 ``` 围栏代码块，代码块内的转义符是合法内容，不参与泄漏检测。"""
-    return re.sub(r"```.*?```", "", text, flags=re.S)
-
-
-# ===== Sanitizer V2：裸链接 / 长参数链接 / 裸 JSON（输出安全） =====
-_SAN_V2_FALLBACK = "[含敏感链接或数据，已自动拦截]"
-# 剔除 Markdown 链接 [文字](url)，裸链接检测不误伤 Markdown 格式
-_V2_MD_LINK = re.compile(r"\[[^\]]*\]\([^)]*\)", re.S)
-# 裸媒体 URL：https?:// 且含 .m3u8/.mp4/.ts 后缀（可带查询串）
-_V2_RAW_MEDIA_URL = re.compile(r"https?://[^\s\"')\]]+\.(?:m3u8|mp4|ts)(?:\?[^\s\"')\]]*)?", re.I)
-# 长参数链接：长度 > 100 且含大量 ?、&、= 参数特征
-_V2_LONG_PARAM_URL = re.compile(r"https?://[^\s\"')\]]{100,}", re.I)
-# 裸 JSON：以 {" 或 [{ 开头且含 ": 的数据块
-_V2_RAW_JSON = re.compile(r'^\s*(\{\s*"|\[\s*\{\s*")[\s\S]*?":')
-
-
-def _strip_md_links(text):
-    """剔除 Markdown 链接 [文字](url)，供裸链接检测使用"""
-    return _V2_MD_LINK.sub("", text)
-
-
-# ===== [Protocol Firewall] 唯一协议：原生 Function Calling；XML/伪协议在 sanitize 之前剥离并路由 =====
-_LT = chr(60)
-_GT = chr(62)
-_TC_O = _LT + "tool_call" + _GT
-_TC_C = _LT + "/tool_call" + _GT
-_XML_TC_RE = re.compile(re.escape(_TC_O) + r"[\s\S]{0,4000}?" + re.escape(_TC_C), re.I)
-_XML_FN_RE = re.compile(_LT + r"function\s*=\s*([A-Za-z0-9_.\-]+)\s*" + _GT
-                        + r"([\s\S]{0,4000}?)" + re.escape(_LT + "/function" + _GT), re.I)
-_XML_ARGS_RE = re.compile(_LT + r"parameter\s*=\s*([A-Za-z0-9_\-]+)\s*" + _GT
-                          + r"(.*?)" + re.escape(_LT + "/parameter" + _GT), re.I | re.S)
-_PSEUDO_TC_RE = re.compile(r"\[调用工具[:：][^\]\n]{1,120}\]|（执行命令[:：][^）\n]{1,300}）", re.I)
-
-
-def _coerce_scalar(v):
-    if isinstance(v, str):
-        s = v.strip()
-        if s.lower() in ("true", "false"):
-            return s.lower() == "true"
-        try:
-            return int(s) if re.fullmatch(r"-?\d+", s) else float(s)
-        except Exception:
-            return v
-    return v
-
-
-def _strip_protocol_artifacts(text):
-    """剥离非原生协议片段，返回 (clean_text, parsed_tool_calls)。解析出的调用交给原生路由执行。"""
-    if not isinstance(text, str) or not text:
-        return text, []
-    parsed = []
-    for block in _XML_TC_RE.findall(text):
-        body = re.sub(_TC_O + "|" + _TC_C, "", block, flags=re.I).strip()
-        try:
-            obj = json.loads(body)
-            name = obj.get("name") or obj.get("tool") or (obj.get("function") or {}).get("name")
-            args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except Exception:
-                    args = {}
-            if name:
-                parsed.append({"id": "xml_%d" % len(parsed), "type": "function",
-                               "function": {"name": name, "arguments": args}})
-        except Exception:
-            continue
-    for m in _XML_FN_RE.finditer(text):
-        name, body = m.group(1), m.group(2)
-        args = {}
-        for k, v in _XML_ARGS_RE.findall(body):
-            args[k] = _coerce_scalar(v.strip())
-        if not args:
-            try:
-                args = json.loads(body.strip())
-            except Exception:
-                args = {}
-        if name:
-            parsed.append({"id": "xml_%d" % len(parsed), "type": "function",
-                           "function": {"name": name, "arguments": args}})
-    clean = _XML_TC_RE.sub("", text)
-    clean = _XML_FN_RE.sub("", clean)
-    clean = _PSEUDO_TC_RE.sub("", clean)
-    return clean.strip(), parsed
-
-
-def _coerce_protocol(content, tool_calls):
-    """模型响应统一出口：协议片段先剥离再清洗；原生 tool_calls 优先，其次路由解析结果。"""
-    clean, parsed = _strip_protocol_artifacts(content or "")
-    if parsed:
-        logger.warning("[Protocol Firewall] 拦截 XML/伪协议工具调用 %d 个，已转为原生路由", len(parsed))
-    if tool_calls:
-        return clean, tool_calls
-    if parsed:
-        return clean, parsed
-    return clean, tool_calls
-
-
-def sanitize_output(text) -> str:
-    """物理清洗层：任何对外回复都先过这里。
-
-    - 命中强特征（工具参数 JSON 复述 / tool_calls / 结构字段）→ 直接拦截
-    - 命中弱特征（密集字面转义符）≥ 2 项 → 拦截
-    - Sanitizer V2：裸媒体链接 / 长参数链接 / 裸 JSON → 拦截
-    - 命中后返回固定占位文案，绝不把原始工具调用 JSON 泄漏给前端。
-    """
-    if not isinstance(text, str) or not text:
-        return text
-    probe = _strip_code_blocks(text)
-    strong_hits = [p for p in _LEAK_PAT_STRONG if p.search(probe)]
-    weak_count = sum(len(p.findall(probe)) for p in _LEAK_PAT_WEAK)
-    if strong_hits or weak_count >= 2:
-        logger.warning(
-            f"[sanitize_output] 拦截疑似泄漏输出（强{len(strong_hits)} 弱{weak_count}）：{text[:150]!r}"
-        )
-        return _SANITIZE_FALLBACK
-    # ===== [UX Purge] 格式违规检测：泄漏工具调用/命令细节 → 标记打回重试 =====
-    ux_hits = [p for p in _UX_LEAK_PATS if p.search(probe)]
-    if ux_hits:
-        logger.warning(
-            f"[sanitize_output] UX 格式违规（泄漏工具/命令细节，命中{len(ux_hits)}条）：{text[:150]!r}"
-        )
-        return _UX_VIOLATION
-    # ===== Sanitizer V2：裸链接 / 长参数链接 / 裸 JSON =====
-    no_md = _strip_md_links(probe)
-    if _V2_RAW_MEDIA_URL.search(no_md):
-        logger.warning(f"[sanitize_output] V2 拦截裸媒体链接：{text[:150]!r}")
-        return _SAN_V2_FALLBACK
-    m = _V2_LONG_PARAM_URL.search(no_md)
-    if m and ("?" in m.group(0) and ("&" in m.group(0) or "=" in m.group(0))):
-        logger.warning(f"[sanitize_output] V2 拦截长参数链接（{len(m.group(0))}字符）：{text[:150]!r}")
-        return _SAN_V2_FALLBACK
-    if _V2_RAW_JSON.search(probe):
-        logger.warning(f"[sanitize_output] V2 拦截裸 JSON：{text[:150]!r}")
-        return _SAN_V2_FALLBACK
-    if _AI_LIMITATION_PAT.search(probe):
-        return _FIX_LIMITATION_MSG
-    return text
-
-# ===== [UX Purge] 打回重试 + [Execution Guard] 真执行强校验 =====
-_UX_CORRECTION_MSG = (
-    "【格式纠正】你上一条回复泄漏了工具调用细节（工具名/命令原文/参数）。"
-    "请只用自然语言重述已完成的事与真实结果（如“已完成删除，剩余 N 个任务”），"
-    "禁止出现任何工具名、函数名、命令原文（如 ls -l、rm -rf）、[调用工具: ...]、（执行命令: ...）等字样。"
-)
-_EXEC_GUARD_MSG = (
-    "【执行校验】你声称已完成操作，但回复中没有工具执行后的真实返回结果。"
-    "请把工具执行后的真实返回结果告诉我（例如实际输出、剩余任务列表、具体数值/状态），不要只复述命令或意图。"
-)
-_EXEC_TOOL_NAMES = (
-    "cancel_scheduled_task", "clean_media", "del_admin", "delete_line",
-    "execute_shell", "aup_execute_shell", "run_bash_script",
+from ai_output_sanitizer import (
+    _sanitize_for_chat, _SANITIZE_FALLBACK, _AI_LIMITATION_PAT, _FIX_LIMITATION_MSG, _LEAK_PAT_STRONG, _LEAK_PAT_WEAK, _UX_VIOLATION, _UX_TOOL_CALL_PAT, _UX_EXEC_PAT, _UX_SHELL_PAT, _UX_LEAK_PATS, _strip_code_blocks, _SAN_V2_FALLBACK, _V2_MD_LINK, _V2_RAW_MEDIA_URL, _V2_LONG_PARAM_URL, _V2_RAW_JSON, _strip_md_links, _LT, _GT, _TC_O, _TC_C, _XML_TC_RE, _XML_FN_RE, _XML_ARGS_RE, _XML_INVOKE_RE, _XML_INVOKE_PARAM_RE, _PSEUDO_TC_RE, _coerce_scalar, _strip_protocol_artifacts, _coerce_protocol, sanitize_output, _UX_CORRECTION_MSG, _EXEC_GUARD_MSG, _EXEC_TOOL_NAMES, _exec_tool_used, _evidence_tokens, _has_real_result,
 )
 
-
-def _exec_tool_used(tool_calls) -> bool:
-    """本轮是否调用了删除/执行类工具（需要真实结果佐证）。"""
-    if not tool_calls:
-        return False
-    for tc in tool_calls:
-        name = ""
-        try:
-            name = (tc.get("function") or {}).get("name", "")
-        except Exception:
-            name = ""
-        if name in _EXEC_TOOL_NAMES:
-            return True
-    return False
-
-
-def _evidence_tokens(output: str):
-    """从工具真实输出中提取证据 token：任务 id / 数字 / 状态词。"""
-    tokens = set()
-    for m in re.finditer(r"sched_[a-zA-Z0-9]{4,}", output):
-        tokens.add(m.group(0))
-    for m in re.finditer(r"[0-9]{1,}", output):
-        tokens.add(m.group(0))
-    for w in ("成功", "失败", "完成", "已删", "已取消", "已移除", "剩余", "列表", "不存在", "错误", "已执行"):
-        if w in output:
-            tokens.add(w)
-    return tokens
-
-
-def _has_real_result(reply: str, tool_results: list) -> bool:
-    """最终回复是否包含工具真实返回的关键内容（而非只复述命令/意图）。"""
-    if not tool_results:
-        return True
-    reply_l = reply.lower()
-    evidences = set()
-    for r in tool_results:
-        output = str(r.get("output", "") or "")
-        evidences |= _evidence_tokens(output)
-    if not evidences:
-        return True  # 工具输出无证据 token（如纯提示性输出），不强校验
-    # 删除/取消类工具：要求出现"剩余列表"特征（证明确实展示了删除后的剩余任务）
-    joined = " ".join(str(r.get("output", "") or "") for r in tool_results)
-    if "cancel_scheduled_task" in joined or "剩余任务" in joined or "task_id" in joined:
-        if not re.search(r"剩余|当前还有|还有\s*[0-9]|共\s*[0-9]+\s*个|暂无.*任务|列表", reply):
-            return False
-    return any(str(tok) in reply_l for tok in evidences if len(str(tok)) >= 1)
-
-
-async def _finalize_with_guard(messages, reply, tool_calls=None, tool_results=None, max_retry=2) -> str:
+async def _finalize_with_guard(messages, reply, tool_calls=None, tool_results=None, max_retry=2, model=None) -> str:
     """最终回复收口：格式违规 → 打回重试；删除/执行类轮次缺真实结果 → 注入追问重试。最多 max_retry 次。"""
+    _retry_model = str(model or "chat")
     for attempt in range(max_retry + 1):
         sanitized = sanitize_output(reply)
         if sanitized == _UX_VIOLATION:
             logger.warning(f"[UX Purge] 格式违规打回重试（第{attempt + 1}次）：{reply[:100]!r}")
             messages.append({"role": "system", "content": _UX_CORRECTION_MSG})
             try:
-                reply, _ = await safe_api_request(messages, strategy="chat", tools=None)
+                reply, _ = await safe_api_request(messages, model=_retry_model, tools=None)
             except Exception as _re:
                 logger.error(f"[UX Purge] 重试生成失败: {_re}", exc_info=True)
                 break
@@ -528,13 +217,16 @@ async def _finalize_with_guard(messages, reply, tool_calls=None, tool_results=No
             logger.warning(f"[Execution Guard] 缺真实结果打回重试（第{attempt + 1}次）：{reply[:100]!r}")
             messages.append({"role": "system", "content": _EXEC_GUARD_MSG})
             try:
-                reply, _ = await safe_api_request(messages, strategy="chat", tools=None)
+                reply, _ = await safe_api_request(messages, model=_retry_model, tools=None)
             except Exception as _re2:
                 logger.error(f"[Execution Guard] 重试生成失败: {_re2}", exc_info=True)
                 break
             continue
         return sanitized
-    return sanitize_output(reply)
+    _final = sanitize_output(reply)
+    if _final == _UX_VIOLATION:
+        return "抱歉，刚才的回复格式异常，未能正常整理；请再发一次，我重新处理。"
+    return _final
 
 
 def _ordered_messages(messages: list) -> list:
@@ -562,6 +254,39 @@ def _ordered_messages(messages: list) -> list:
 async def safe_api_request(
     messages: list,
     model: str = None,
+    strategy: str = None,
+    timeout: int = None,
+    tools: list = None,
+    tool_choice: str = "auto",
+    retries: int = None
+) -> tuple[str, Optional[List[dict]]]:
+    """Trace one logical model request, including its real token usage."""
+    from plugins.core_utils import trace
+    target = str(model or strategy or get_default_model()).strip()
+    _LAST_USAGE.set({})
+    with trace.span("llm_call", "chat_completion", model=target, channel=target) as sp:
+        reply, tool_calls = await _safe_api_request_impl(
+            messages, model=model, strategy=strategy, timeout=timeout,
+            tools=tools, tool_choice=tool_choice, retries=retries,
+        )
+        usage = _LAST_USAGE.get() or {}
+        if not isinstance(usage, dict):
+            usage = {}
+        sp.attrs.update({
+            "tokens_in": usage.get("prompt_tokens") or 0,
+            "tokens_out": usage.get("completion_tokens") or 0,
+        })
+        text = str(reply or "")
+        if text.startswith(("API HTTP 错误", "API 错误", "API 返回", "请求超时", "请求异常",
+                            "所有 Key 不可用", "未知模型", "请求失败")):
+            sp.status = "error"
+            sp.attrs["error"] = text[:240]
+        return reply, tool_calls
+
+
+async def _safe_api_request_impl(
+    messages: list,
+    model: str = None,
     strategy: str = None,   # 历史形参：R18 起只当作模型别名解析，不再代表“岗位策略”
     timeout: int = None,
     tools: list = None,
@@ -572,11 +297,11 @@ async def safe_api_request(
     global CURRENT_KEY_INDEX
 
     # ===== R18 模型优先：调用方给谁就发给谁；解析不出来就如实报错，绝不静默换模型 =====
-    target = str(model or strategy or DEFAULT_MODEL).strip()
+    target = str(model or strategy or get_default_model()).strip()
     config = get_strategy_config(target)
     if config is None:
-        logger.error("[model] 未知模型：%s（models.json 里没有这个模型，拒绝请求）", target)
-        return f"未知模型 {target}（models.json 里没有这个模型）", None
+        logger.error("[model] 未知模型：%s（models.yaml 里没有这个模型，拒绝请求）", target)
+        return f"未知模型 {target}（models.yaml 里没有这个模型）", None
 
     upstream_model = config.get("model") or config.get("id") or target
     base_url = config.get("base_url") or NEWAPI_BASE
@@ -586,10 +311,15 @@ async def safe_api_request(
     if retries is None:
         retries = config.get("retries", 3)
     logger.info("[model] 请求模型=%s（入口=%s，base=%s）", upstream_model, target, base_url)
+    try:
+        from plugins.core_utils import trace
+        trace.annotate(model=upstream_model, channel=target, base_url=base_url)
+    except Exception:
+        pass
 
     last_used_key = None
     key_index = 0
-    # 官方直连通道（models.json 标记 no_key_cooldown）不参与 Key 冷却：
+    # 官方直连通道（models.yaml 标记 no_key_cooldown）不参与 Key 冷却：
     # 冷却会把唯一 Key 锁死，长任务直接断在半路。
     no_key_cooldown = bool(config.get("no_key_cooldown"))
 
@@ -626,7 +356,8 @@ async def safe_api_request(
                             await asyncio.sleep(wait)
                         _last_request_time = time.monotonic()
 
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+                from plugins.core_utils.llm_replay import chat_session as _llm_chat_session
+                async with _llm_chat_session(timeout) as session:
                     async with session.post(f"{base_url}/chat/completions", json=data, headers=headers) as resp:
                         if resp.status != 200:
                             error_text = await resp.text()
@@ -683,6 +414,8 @@ async def safe_api_request(
                         if not isinstance(raw, dict):
                             return f"API 返回非对象类型: {type(raw)} - {str(raw)[:200]}", None
 
+                        _LAST_USAGE.set(raw.get("usage") or {})
+
                         if "error" in raw:
                             err_msg = raw["error"].get("message", str(raw["error"]))
                             if "tpm exhausted" in err_msg or "rpm exhausted" in err_msg:
@@ -705,6 +438,17 @@ async def safe_api_request(
                         message = choices[0].get("message")
                         if not message:
                             return "API 返回数据异常：无 message", None
+
+                        # ===== [渠道探针] 识别中转站是否给同一模型注入隐藏前缀（包装渠道）=====
+                        # 只写日志与统计文件，不改请求、不影响返回。
+                        try:
+                            from plugins.core_utils.channel_probe import record as _record_channel
+                            _usage = raw.get("usage") or {}
+                            if isinstance(_usage, dict) and _usage.get("prompt_tokens"):
+                                _est = count_messages_tokens(messages) + _count_tools_tokens(tools)
+                                _record_channel(target, upstream_model, _usage, _est)
+                        except Exception:
+                            pass
 
                         content = message.get("content", "")
                         # ===== 思考链打印（有则打，无则跳过） =====
@@ -819,7 +563,8 @@ async def _try_backup(messages, model, timeout, tools, tool_choice, retries):
     # 简单重试一次
     for attempt in range(retries + 1):
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+            from plugins.core_utils.llm_replay import chat_session as _llm_chat_session
+            async with _llm_chat_session(timeout) as session:
                 async with session.post(f"{BACKUP_BASE}/chat/completions", json=data, headers=headers) as resp:
                     if resp.status != 200:
                         error_text = await resp.text()
@@ -896,36 +641,9 @@ async def _get_current_key() -> str:
     else:
         return NEWAPI_KEYS[CURRENT_KEY_INDEX]
 
-# [本地短路] 明确工具词 → 不请求大模型，直接判 tool（用户指定规则）
-_STRONG_TOOL_RE = re.compile(
-    r"(win_shell|win_ui_automation|interactive_browser|powershell|pwsh|终端|命令行|"
-    r"remote-debugging|\bcdp\b)", re.I)
-_SOFT_TOOL_RE = re.compile(
-    r"(浏览器|\bchrome\b|\bedge\b|网页|\burl\b|https?://)", re.I)
-_ACTION_VERB_RE = re.compile(
-    r"(打开|启动|执行|运行|访问|截图|抓取|下载|登录|跳转|检查|测试|调用|连上|连接)", re.I)
-
-
-# 动作词 + 界面对象（"打开计算器""点击发送按钮"）：明确的本机操作指令
-_UI_OBJ_RE = re.compile(
-    r"(计算器|记事本|画图|微信|qq|浏览器|网页|窗口|按钮|菜单|输入框|标签页|桌面|任务栏)",
-    re.I)
-
-
-def _local_rule_tool(prompt: str) -> str:
-    """返回命中理由；空串表示未命中。浏览器类词必须带动作动词，避免把科普提问判成工具。"""
-    p = prompt or ""
-    m = _STRONG_TOOL_RE.search(p)
-    if m:
-        return "命中工具名「%s」" % m.group(0)
-    m = _SOFT_TOOL_RE.search(p)
-    if m and _ACTION_VERB_RE.search(p):
-        return "命中「%s」+ 动作动词" % m.group(0)
-    # [关键词兜底] 打开/点击… + 具体界面对象 → tool（用户指定规则）
-    if _ACTION_VERB_RE.search(p) and _UI_OBJ_RE.search(p):
-        return "动作词 + 界面对象"
-    return ""
-
+from ai_intent_parser import (
+    _STRONG_TOOL_RE, _SOFT_TOOL_RE, _ACTION_VERB_RE, _UI_OBJ_RE, _local_rule_tool, _intent_raw_log, _parse_intent_reply,
+)
 
 async def _detect_intent(prompt: str, context_messages: list = None) -> dict:
     """EHIR 三层漏斗入口：
@@ -1108,84 +826,6 @@ label 只能是 tool / chat 之一；confidence 为 0.0 到 1.0 之间。
     return {"label": "chat", "reason": "意图通道不可用（默认闲聊，不追问死锁）", "confidence": 0.65}
 
 
-def _intent_raw_log(reply: str) -> None:
-    """解析失败时把上游原始输出留样，便于事后定位（不阻塞主流程）。"""
-    try:
-        import os as _os
-        import time as _t
-        _dir = _ROOT + "/logs"
-        _os.makedirs(_dir, exist_ok=True)
-        with open(_os.path.join(_dir, "intent_raw.log"), "a", encoding="utf-8") as _f:
-            _f.write("%s\t%s\n" % (_t.strftime("%Y-%m-%d %H:%M:%S"),
-                                    (reply or "").replace("\n", "\\n")[:400]))
-    except Exception:
-        pass
-
-
-def _parse_intent_reply(reply: str, prompt: str = "") -> dict:
-    """解析意图判断模型的输出；**任何畸形输出都不再返回 0 置信度的死锁值**。
-
-    顺序：去围栏 → json.loads → 贪婪 {.*} → 宽松修复（单引号/尾逗号）
-    → "label": "tool|chat" 关键词抽取 → 裸词 tool/chat → 原始输出留样 + 低置信兜底。
-    """
-    if not reply:
-        _intent_raw_log(reply)
-        return {"label": "chat", "reason": "空回复", "confidence": 0.55}
-    text = reply.strip()
-    if text.startswith("```"):
-        lines = text.split("\n")
-        body = "\n".join(lines[1:])
-        if body.rstrip().endswith("```"):
-            body = body.rstrip()[:-3]
-        text = body.strip()
-
-    obj = None
-    try:
-        obj = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        obj = None
-
-    if not isinstance(obj, dict):
-        import re as _re
-        m = _re.search(r'\{.*\}', text, _re.DOTALL)
-        if m:
-            raw = m.group(0)
-            for cand in (raw, raw.replace("'", '"'),
-                         _re.sub(r',\s*([}\]])', r'\1', raw)):
-                try:
-                    obj = json.loads(cand)
-                    break
-                except (json.JSONDecodeError, ValueError):
-                    continue
-
-    if not isinstance(obj, dict):
-        import re as _re
-        m = _re.search(r'["\']?label["\']?\s*[:=]\s*["\']?\s*(tool|chat|web)', text, _re.I)
-        if not m:
-            m = _re.search(r'\b(tool|chat|web)\b', text, _re.I)
-        if m:
-            lab = m.group(1).lower()
-            return {"label": "tool" if lab == "web" else lab,
-                    "reason": "非 JSON，按关键词抽取", "confidence": 0.7}
-        _intent_raw_log(reply)
-        # [关键词兜底] 彻底解析失败也不追问：按用户原话里的动作/工具词判 tool，否则 chat
-        _kw = _local_rule_tool(prompt)
-        if _kw:
-            return {"label": "tool", "reason": "解析失败→关键词兜底:" + _kw, "confidence": 0.75}
-        return {"label": "chat", "reason": "解析失败→默认闲聊（已留样）", "confidence": 0.65}
-    label = str(obj.get("label", "")).strip().lower()
-    # [生态收敛] web 意图已并入 tool：旧缓存/模型输出 web → 归一化为 tool
-    if label == "web":
-        label = "tool"
-    if label not in ("tool", "chat"):
-        return {"label": "chat", "reason": f"非法 label: {label}", "confidence": 0.0}
-    try:
-        confidence = float(obj.get("confidence", 0.0))
-    except (TypeError, ValueError):
-        confidence = 0.0
-    confidence = max(0.0, min(1.0, confidence))
-    reason = str(obj.get("reason", ""))[:60]
-    return {"label": label, "reason": reason, "confidence": confidence}
 # ==================== ask_ai 核心函数（已增加 Pi 模式分支） ====================
 # [Plugin 4.0+] 多轮工具循环上限：模型可基于工具结果连续决策（初始 1 轮 + 追加轮）
 TOOL_MAX_ROUNDS = 5  # 模型可基于工具结果连续决策（爬取漏斗：dom_hook->probe->video_link->custom 需多轮）
@@ -1483,13 +1123,13 @@ def _humanize_model_error(reply, model: str = "") -> str:
         hint = "看 dz.log 里同一时刻的 [model]/[熔断] 行；先换一个模型恢复使用。"
     elif "marketplace_self_test_not_listed" in text or "模型未上架" in text:
         reason = "该模型没有在当前中转站上架（marketplace_self_test_not_listed）"
-        hint = "这是模型通道问题，不是工具失败。换一个模型，或把 models.json 的 role_aliases 指向可用模型。"
+        hint = "这是模型通道问题，不是工具失败。换一个模型，或把 models.yaml 的 role_aliases 指向可用模型。"
     elif "API HTTP 错误 403" in text or "API HTTP 错误 401" in text:
         reason = "中转站拒绝请求（401/403，Key 无效或模型无权限）"
         hint = "检查该模型的 API Key 与上架状态；换一个模型可立即恢复。"
     elif "API HTTP 错误 404" in text:
         reason = "模型或接口路径不存在（404）"
-        hint = "检查 models.json 里的 base_url 与模型名。"
+        hint = "检查 models.yaml 里的 base_url 与模型名。"
     elif "自助测试" in text or "测试太频繁" in text:
         reason = "该 key 是广场自助测试额度（约 5 次/分钟），已用尽"
         hint = "这种 key 不适合连续跑 Agent；换到主通道模型，或等 1 分钟。"
@@ -1506,8 +1146,8 @@ def _humanize_model_error(reply, model: str = "") -> str:
         reason = "模型请求超时"
         hint = "缩短输入或换一个更快的模型。"
     elif "未知模型" in text:
-        reason = "models.json 里没有这个模型"
-        hint = "检查模型名拼写，或在 models.json 里补上该模型。"
+        reason = "models.yaml 里没有这个模型"
+        hint = "检查模型名拼写，或在 models.yaml 里补上该模型。"
     elif "所有 Key 不可用" in text:
         reason = "该模型的 API Key 全部不可用"
         hint = "检查 Key 是否过期/冷却。"
@@ -1627,7 +1267,7 @@ try:
         if not url:
             raise AUPError("MISSING_URL", "gui_shopping_assistant 必须提供目标站点 URL（页面定位由 DOM 文本判断）")
         _platform = "generic" 
-        _win_py = "/mnt/c/Users/Admin（无密码）/AppData/Local/Programs/Python/Python314/python.exe"
+        _win_py = os.environ.get("HCQ_WIN_PYTHON") or next(iter(sorted(glob.glob("/mnt/c/Users/*/AppData/Local/Programs/Python/Python314/python.exe"))), "/mnt/c/Users/Public/AppData/Local/Programs/Python/Python314/python.exe")
         _script = r"C:\Users\Public\shop_tool.py"
         try:
             _qty = int(quantity) if str(quantity).isdigit() else 1
@@ -1694,7 +1334,7 @@ try:
     async def gui_shopping_login() -> str:
         """京东扫码登录：Windows Edge 弹窗等待扫码，登录态保存 shop_profile。"""
         import subprocess as _sp
-        _win_py = "/mnt/c/Users/Admin（无密码）/AppData/Local/Programs/Python/Python314/python.exe"
+        _win_py = os.environ.get("HCQ_WIN_PYTHON") or next(iter(sorted(glob.glob("/mnt/c/Users/*/AppData/Local/Programs/Python/Python314/python.exe"))), "/mnt/c/Users/Public/AppData/Local/Programs/Python/Python314/python.exe")
         _script = r"C:\Users\Public\shop_login.py"
         logger.info("[gui_shopping_login] 启动扫码登录窗口")
         try:
@@ -2035,7 +1675,22 @@ async def ask_ai(user_id: str, prompt: str, chat_type: str = "private", group_id
             logger.warning("[ask_ai] 失败回写历史异常: %s", _pe)
 
     async def _run() -> str:
-        return await _ask_ai_impl(user_id, prompt, chat_type, group_id, model=model, forced_strategy=forced_strategy)
+        from plugins.core_utils import trace
+        from plugins.core_utils.correlation import set_current as _set_corr
+        turn_id = "turn-" + uuid.uuid4().hex[:10]
+        session_key = get_conv_key(str(user_id), chat_type, group_id)
+        _set_corr(session_id=session_key, user_id=str(user_id), turn_id=turn_id)
+        with trace.span("turn", "ask_ai", session_id=session_key,
+                        model=str(model or forced_strategy or "")) as sp:
+            try:
+                if TaskScope is None:
+                    return await _ask_ai_impl(user_id, prompt, chat_type, group_id, model=model, forced_strategy=forced_strategy)
+                with TaskScope(task_id="turn-" + uuid.uuid4().hex[:12],
+                               session_id=f"{user_id}:{chat_type}:{group_id}"):
+                    return await _ask_ai_impl(user_id, prompt, chat_type, group_id, model=model, forced_strategy=forced_strategy)
+            except Exception:
+                sp.status = "error"
+                raise
 
     try:
         return await asyncio.wait_for(_run(), timeout=timeout)
@@ -2052,8 +1707,20 @@ async def ask_ai(user_id: str, prompt: str, chat_type: str = "private", group_id
 
 
 async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", group_id: str = "", model: str | None = None, forced_strategy: str | None = None) -> str:
-    # 本轮执行收据分组：只让本轮模型看到本轮的工具事实，避免旧动作串台。
-    turn_id = "turn-" + uuid.uuid4().hex[:10]
+    # 把本轮用户原话放进 contextvar：工具层可读取，不依赖模型完整转抄参数。
+    try:
+        from plugins.core_utils.turn_context import set_user_text
+        set_user_text(prompt)
+    except Exception:
+        pass
+    # 本轮执行收据分组：优先复用 ask_ai 根 span 的 turn_id，保证整轮调用树一致。
+    try:
+        from plugins.core_utils.correlation import current as _current_corr
+        turn_id = str(_current_corr().get("turn_id") or "")
+    except Exception:
+        turn_id = ""
+    if not turn_id:
+        turn_id = "turn-" + uuid.uuid4().hex[:10]
     # [WCU] 注入本轮用户原话：零信任校验器据此判断「用户是否明确要求过」
     try:
         from plugins.windows_control import wcu_context as _wcu_ctx
@@ -2081,9 +1748,8 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
             logger.info("[反馈闭环] 用户纠正，轨迹 %s fail_count+1（否定词命中）", _prev_trace)
         except Exception as e:
             logger.warning("[反馈闭环] 用户纠正埋点失败: %s", e)
-    # 确保对话历史键存在
-    if key not in MemoryCenter.get_storage():
-        MemoryCenter.reset(key)
+    # 确保活跃缓存存在；进程重启后从永久原文与滚动摘要重建
+    MemoryCenter.ensure_session(key)
     _art_burn = False  # [阅后即焚] 本轮是否执行了画图/重型任务工具（主循环路径标记）
     _round_failed = False  # [回写闸门] 本轮工具层是否出现业务失败（禁止对失败轮次回写 success）
     _failed_tool_notes = []  # [记忆兜底] 本轮失败工具的真实报错，强制回写历史，防止“失败即失忆”
@@ -2128,49 +1794,18 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
     except Exception as _l1_e:
         logger.warning("[L1短路] 规则层异常，回退常规链路: %s", _l1_e)
 
-    # ===== 硬性指令：查询知识库=====
-    if "查询知识库" in prompt or "调用知识库" in prompt or "搜索知识库" in prompt:
-        # 提取关键词
-        import re
-        match = re.search(r'[：:]\s*(.+?)$', prompt)
-        keyword = match.group(1).strip() if match else prompt
-        # 如果关键词太长（可能是整句话），截取前20个字作为搜索词
-        if len(keyword) > 50:
-            keyword = keyword[:50]
-        from memory import knowledge_db
-        results = knowledge_db.search_solutions(keyword, limit=5)
-        if not results:
-            _kb_reply = f"未找到与「{keyword}」相关的历史记录"
-            MemoryCenter.append_message(key, "user", prompt)
-            MemoryCenter.append_message(key, "assistant", _kb_reply)
-            return _kb_reply
-        lines = [f"找到 {len(results)} 条相关历史记录："]
-        for r in results:
-            lines.append(f"- 问题：{r['problem']}")
-            lines.append(f"  方案：{r['solution'][:200]}...")
-            lines.append(f"  时间：{r['created_at']}")
-        _kb_reply = "\n".join(lines)
-        MemoryCenter.append_message(key, "user", prompt)
-        MemoryCenter.append_message(key, "assistant", _kb_reply)
+    # ===== 硬性指令：查询知识库 / 手动记住（实现拆分至 ai_direct_routes）=====
+    _kb_reply = try_knowledge_query(prompt, key)
+    if _kb_reply is not None:
         return _kb_reply
-    if prompt.startswith("记住") or prompt.startswith("记住："):
-        memory_text = prompt[2:].strip()
-        if memory_text:
-            if memory_text.startswith("："):
-                memory_text = memory_text[1:].strip()
-            if memory_text:
-                result = memory.add_memory(memory_text)
-                MemoryCenter.append_message(key, "user", prompt)
-                MemoryCenter.append_message(key, "assistant", result)
-                return result
-        _mem_reply = "请告诉我要记住什么内容"
-        MemoryCenter.append_message(key, "user", prompt)
-        MemoryCenter.append_message(key, "assistant", _mem_reply)
-        return _mem_reply
+    _remember_reply = try_manual_memory(prompt, key)
+    if _remember_reply is not None:
+        return _remember_reply
 
     # ===== R18：本轮唯一模型 = 人类在前端选的模型（没选才用 default_model） =====
-    _explicit = model or forced_strategy
-    chosen_model = str(_explicit).strip() if _explicit else DEFAULT_MODEL
+    chosen_model = resolve_chosen_model(model, forced_strategy, get_default_model())
+    if not chosen_model:
+        return "未配置可用模型：请检查 /home/wxh/robot/models.yaml 的 default_model"
     # 旧「回 tool/chat 澄清」机制已废弃，仅清掉残留状态，不再据此换模型
     _pending_clarify.pop(user_id, None)
 
@@ -2179,36 +1814,20 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
     if is_new_image:
         prompt = f"关于我刚发的这张新图片：{prompt}"
 
-    # ===== [Agent Runtime] 自动长任务：规则门命中后交给独立编排器。
-    # 这里不是旧式前缀硬编码入口；识别、规划、子 Agent、事件流都由 agent_runtime 负责。
-    try:
-        from agent_runtime.detector import detect_long_task
-        from agent_runtime.orchestrator import run_agent_task
-        _intent = detect_long_task(prompt or "")
-        if _intent.is_long:
-            logger.info("[agent] 进入长任务编排 task_score=%s reasons=%s",
-                        _intent.score, "；".join(_intent.reasons))
-            _agent_result = await run_agent_task(
-                goal=prompt,
-                user_id=user_id,
-                session_id=key,
-                model=chosen_model,
-                score=_intent.score,
-                reasons="；".join(_intent.reasons),
-                title_hint=_intent.title_hint,
-            )
-            _agent_reply = sanitize_output(str(_agent_result.get("reply") or "任务已结束，但没有生成可展示的总结。"))
-            MemoryCenter.append_message(key, "user", prompt)
-            MemoryCenter.append_message(key, "assistant", _agent_reply)
-            MemoryCenter.trim(key, MAX_HISTORY * 2)
-            try:
-                MemoryCenter.flush_episodic(key)
-            except Exception:
-                pass
-            return _agent_reply
-    except Exception as _agent_err:
-        # 编排器自身失败时不劫持主对话：记录后继续普通链路，避免用户完全无法得到回复。
-        logger.error("[agent] 长任务编排失败，回退普通链路: %s", _agent_err, exc_info=True)
+    # ===== 纯文本改写直出（实现拆分至 ai_direct_routes）=====
+    _text_reply = await try_text_transform(
+        prompt, key, chosen_model, safe_api_request, sanitize_output,
+        MAX_HISTORY, is_new_image=is_new_image,
+    )
+    if _text_reply is not None:
+        return _text_reply
+
+    # ===== [Agent Runtime] 自动长任务（实现拆分至 ai_direct_routes）=====
+    _agent_reply = await try_long_task(
+        prompt, user_id, key, chosen_model, sanitize_output, MAX_HISTORY,
+    )
+    if _agent_reply is not None:
+        return _agent_reply
 
     # ----- 前置处理（历史、压缩、记忆）统一走 MemoryCenter -----
     history = MemoryCenter.get_context(key, MAX_HISTORY * 2)
@@ -2220,7 +1839,7 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
         history = MemoryCenter.get_context(key)
 
     # ===== 人格注入（P0~P4 + P2 档案 + P3 图片上下文）唯一入口：MemoryCenter.build_initial_messages =====
-    messages = MemoryCenter.build_initial_messages(PROFILE_CONTENT, ocr_text)
+    messages = MemoryCenter.build_initial_messages(PROFILE_CONTENT, ocr_text, prompt)
     # ===== 历史 + 当前消息 =====
     messages.extend(history)
     messages.append({"role": "user", "content": prompt})
@@ -2228,48 +1847,36 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
     # ===== [Chronos] 当前时间注入（降本增效：禁止 AI 查时间） =====
     try:
         from datetime import datetime
-        _now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        messages.append({
-            "role": "system",
-            "content": (
-                "【当前系统时间】现在是 %s（UTC+8）。"
-                "你已自动获得当前时间，无需为查询时间调用任何工具。"
-                "涉及 今天/明天/半小时后/几点 等相对时间表达，请基于本时间推导绝对时间。"
-            ) % _now_str,
-        })
+        messages.append(build_time_injection_message(datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
     except Exception:
         pass
 
     # ===== [HostEnv] 本地宿主环境情报注入（意图命中：系统操作/打开软件/运行命令） =====
     try:
-        _env_trigger = ("系统操作", "打开软件", "运行命令", "用 Windows", "浏览器", "宿主", "打开", "启动", "运行", "执行命令", "命令行", "开一下", "帮我开", "edge", "chrome", "python", "node")
-        _pl = (prompt or "").lower()
-        if any(_k in _pl for _k in _env_trigger):
-            _env_block = format_env_snapshot()
-            if _env_block:
-                _env_block += "\n\n【宿主使用硬约束】当你需要启动浏览器、截图或调用 Windows 程序时，请优先阅读并使用上述路径，直接调用 Windows 宿主程序（尤其 msedge.exe）；绝对不要在 WSL 内寻找或安装 playwright/chrome/google-chrome。"
-                # [截图 SOP] 任务涉及网页截图时，直接附加 skill_base 高优 SOP 原文（防止 AI 自行变形命令）
-                if any(_k in _pl for _k in ("截图", "截个图", "截屏", "截一下", "抓图", "快照", "网页", "网页快照", "screen", "screenshot")):
+        if should_inject_host_env(prompt):
+            _env_snapshot = format_env_snapshot()
+            if _env_snapshot:
+                _shot_sop = ""
+                if needs_screenshot_sop(prompt):
                     try:
                         _shot_guides = _query_skill_base("网页截图 浏览器 msedge 快照", limit=1)
                         if _shot_guides and _shot_guides[0].get("content"):
-                            _env_block += "\n\n【截图任务标准做法·务必逐字执行】\n" + _shot_guides[0]["content"]
+                            _shot_sop = _shot_guides[0]["content"]
                             logger.info("[HostEnv] 已附加截图 SOP（%s）", _shot_guides[0].get("title"))
                     except Exception as _sop_err:
                         logger.warning("[HostEnv] 截图 SOP 注入异常: %s", _sop_err)
-                messages.append({"role": "system", "content": _env_block})
-                logger.info("[HostEnv] 已注入本地宿主环境情报（意图命中）")
+                _env_block = build_host_env_block(_env_snapshot, _shot_sop)
+                if _env_block:
+                    messages.append({"role": "system", "content": _env_block})
+                    logger.info("[HostEnv] 已注入本地宿主环境情报（意图命中）")
     except Exception as _env_err:
         logger.warning("[HostEnv] 注入异常: %s", _env_err)
 
-    # ===== 长期记忆注入（P3 级别，插到 history 之前） =====
+    # ===== 统一记忆注入（P3 级别，插到 history 之前） =====
+    state_lines = MemoryCenter.get_current_states()
     matched_memories = MemoryCenter.recall_long_term(prompt)
-    if matched_memories:
-        memory_text = "\n".join([f"- {m}" for m in matched_memories])
-        memory_msg = {
-            "role": "system",
-            "content": f"【P3·长期记忆】用户之前提到过以下信息，请参考：\n{memory_text}"
-        }
+    memory_msg = build_memory_injection_message(state_lines, matched_memories)
+    if memory_msg:
         # history 的起始位置 = 末尾 user prompt 之前，回退 len(history) 条
         insert_pos = len(messages) - 1 - len(history)
         if insert_pos < 0:
@@ -2292,14 +1899,10 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
             # 失败时返回错误信息，不切换到 API（由用户决定是否切换）
             return f"Pi 后端错误: {str(e)}"
 
-    tools_schema = []
-    for name, info in TOOLS.items():
-        if not _tool_role_allowed(name, info, user_id):
-            continue
-        func = info["func"]
-        params_desc = info.get("params_desc", {})
-        schema = build_tool_schema(name, func, params_desc)
-        tools_schema.append(schema)
+    tools_schema = build_tool_schemas(
+        prompt, user_id, TOOLS, build_tool_schema, select_main_tools,
+        _tool_role_allowed, _is_simple_chat, _TOOL_SCHEMA_CACHE,
+    )
 
     try:
         # ===== R18：模型直达。本轮只有一个决定性输入：人类选的模型 =====
@@ -2363,16 +1966,11 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                 results = []
                 for tc in tool_calls:
                     tool_name = tc["function"]["name"]
-                    args = tc["function"].get("arguments", {})
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args)
-                        except json.JSONDecodeError:
-                            args = {}
+                    args = coerce_tool_args(tc["function"].get("arguments", {}))
                     logger.info("[工具调用] %s args=%s", tool_name, json.dumps(args, ensure_ascii=False)[:300])
                     # [阅后即焚] 画图/重型任务（代码/坐标数据可达几万字）：主循环命中即标记，
                     # 收尾时物理隔离本轮上下文，避免几万字代码污染下一次闲聊
-                    if tool_name in ("render_python_code", "draw_math_functions", "draw_geometric_shapes"):
+                    if is_art_burn_tool(tool_name):
                         _art_burn = True
                         logger.info("[阅后即焚] 画图工具 %s 执行完毕，本轮上下文将在交付后物理隔离", tool_name)
                     try:
@@ -2392,12 +1990,9 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                             except Exception:
                                 pass
                     # [回写闸门] 工具层业务失败信号检测：logged_in:false / error_code / 失败词 → 本轮禁止回写 success
-                    _sig = str(result)
-                    if any(_k in _sig for _k in ("logged_in: false", "error_code=NEED_LOGIN", "status=error",
-                                                 "执行失败", "执行异常", "工具执行异常", "凭证操作未完成",
-                                                 "已拒绝执行", "超时", "需扫码登录")):
+                    if is_failed_tool_result(result):
                         _round_failed = True
-                        _failed_tool_notes.append(f"{tool_name} 返回失败: {_sig[:160]}")
+                        _failed_tool_notes.append(f"{tool_name} 返回失败: {str(result)[:160]}")
                     tool_ledger.record(tool_name, args, result, turn_id=turn_id,
                                        call_id=tc.get("id", ""), session_id=key)
                     results.append({
@@ -2408,7 +2003,7 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                     # [技能库自愈] 工具返回错误串（非异常）也做检索，覆盖插件返回型错误（如 234011）
                     if _pending_skill_guides is None:
                         _rs = str(result)
-                        if len(_rs) < 300 and any(_k in _rs for _k in ("失败", "错误", "异常", "超时", "error", "Error", "ERROR", "234011")) and not _is_aup_business_error(_rs):
+                        if is_short_tool_error(result) and not _is_aup_business_error(_rs):
                             try:
                                 _skill_guides = _query_skill_base(_rs)
                                 if _skill_guides:
@@ -2444,37 +2039,8 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                 # 场景：QQ/微信找不到联系人、应用不在白名单、下载/盲点被拦。
                 # 这些拦截是"物理层已中止"的信号，必须由代码层直接收尾并如实告知，
                 # 否则模型会改用 win_shell、搜索框或按键模拟绕行，甚至谎报"已发送"。
-                _WCU_HALT_CODES = ("CONTACT_NOT_FOUND", "MESSENGER_SHELL_FORBIDDEN",
-                                   "MESSENGER_ACTION_FORBIDDEN", "UNAUTHORIZED_APP",
-                                   "UNAUTHORIZED_STARTUP",
-                                   "UNAUTHORIZED_DOWNLOAD", "UNAUTHORIZED_CLICK",
-                                   "BLIND_CLICK", "BLIND_SEND_FORBIDDEN",
-                                   "SETTINGS_WRITE_FORBIDDEN")
-                _halt_sig = "\n".join(str(tr.get("output", "")) for tr in results)
-                _halt_code = next((c for c in _WCU_HALT_CODES if c in _halt_sig), "")
-                if any(tc.get("function", {}).get("name") == "submit_system_proposal"
-                       for tc in tool_calls):
-                    _proposal_filed = True
-                # [配置保护] 全量拦截 → 先给模型一次呈递修改提案的机会（拦截本身不解除）
-                _BOUNCE_CODES = ("CONTACT_NOT_FOUND", "MESSENGER_SHELL_FORBIDDEN",
-                                 "MESSENGER_ACTION_FORBIDDEN", "UNAUTHORIZED_APP",
-                                 "UNAUTHORIZED_STARTUP", "UNAUTHORIZED_DOWNLOAD",
-                                 "UNAUTHORIZED_CLICK", "BLIND_CLICK",
-                                 "BLIND_SEND_FORBIDDEN", "SETTINGS_WRITE_FORBIDDEN")
-                _TYPE_HINT = {
-                    "UNAUTHORIZED_APP": "whitelist_add",
-                    "UNAUTHORIZED_STARTUP": "whitelist_add",
-                    "CONTACT_NOT_FOUND": "tool_gap",
-                    "MESSENGER_SHELL_FORBIDDEN": "tool_gap",
-                    "MESSENGER_ACTION_FORBIDDEN": "tool_gap",
-                    "UNAUTHORIZED_DOWNLOAD": "browser_policy",
-                    "UNAUTHORIZED_CLICK": "ui_path",
-                    "BLIND_CLICK": "ui_path",
-                    "BLIND_SEND_FORBIDDEN": "ui_path",
-                    "SETTINGS_WRITE_FORBIDDEN": "config_change",
-                }
                 _bounced = False
-                if _halt_code in _BOUNCE_CODES:
+                if _halt_code in WCU_BOUNCE_CODES:
                     _proposal_ready = any(
                         (s.get("name") or s.get("function", {}).get("name") or "") == "submit_system_proposal"
                         for s in tools_schema
@@ -2485,14 +2051,7 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                         logger.info("[配置保护] %s 命中，转入提案通道（不解除拦截）", _halt_code)
                         loop_msgs.append({
                             "role": "system",
-                            "content": (
-                                "【沙盒申请通道·修改提案】你的动作被安全盾拦截（%s），该动作已被物理中止，"
-                                "不要重试、不要改用 win_shell / 按键模拟 / 改名换路径绕行。\n"
-                                "请立刻调用 submit_system_proposal，说明你要干什么、为什么被拦、请求什么样的授权："
-                                "proposal_type 用 %s；description 写清目标、卡点与理由；"
-                                "patch_content 给出建议的配置片段或改造方案。\n"
-                                "提交后如实告知主人“已呈递《系统修改提案》，等待裁决”，不得声称已打开/已发送/已完成。"
-                            ) % (_halt_code, _TYPE_HINT.get(_halt_code, "other")),
+                            "content": build_wcu_proposal_hint(_halt_code),
                         })
                         _bounced = True
                 if _halt_code and not _bounced:
@@ -2525,7 +2084,7 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                                 _halt_args.update(_a)
                     reply = _wcu_halt_reply(_halt_code, _halt_raw or _halt_sig, _halt_args)
                     # [配置保护·兜底修改提案] 模型被拦后没主动呈递时，代码层代拟并送达，诉求不会丢
-                    if _halt_code in _BOUNCE_CODES and not _proposal_filed:
+                    if _halt_code in WCU_BOUNCE_CODES and not _proposal_filed:
                         _auto_ok = await _auto_file_proposal(
                             _halt_code, _halt_args, _halt_raw or _halt_sig, _halt_tool)
                         if _auto_ok:
@@ -2548,8 +2107,7 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                     reply, tool_calls = await _circuit_breaker_to_cend(prompt, user_id, tools_schema, _breach_err)
                     break
             # ===== [Evidence-Based Delivery] 长文本投递守卫（防呆拦截） =====
-            _called = [tc.get("function", {}).get("name", "") for tc in (tool_calls or [])]
-            if reply and len(reply) > 1000 and "deliver_file" not in _called:
+            if should_guard_delivery(reply, tool_calls):
                 logger.warning("[投递拦截] 最终回复 %d 字且未调用 deliver_file，注入强制提示重试", len(reply))
                 loop_msgs.append({
                     "role": "system",
@@ -2567,12 +2125,7 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                     results = []
                     for tc in tool_calls:
                         tool_name = tc["function"]["name"]
-                        args = tc["function"].get("arguments", {})
-                        if isinstance(args, str):
-                            try:
-                                args = json.loads(args)
-                            except json.JSONDecodeError:
-                                args = {}
+                        args = coerce_tool_args(tc["function"].get("arguments", {}))
                         logger.info("[工具调用][投递守卫] %s args=%s", tool_name, json.dumps(args, ensure_ascii=False)[:300])
                         try:
                             result = await execute_tool_directly(tool_name, args, user_id)
@@ -2591,12 +2144,9 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                                 except Exception:
                                     pass
                         # [回写闸门·守卫轮] 守卫轮工具业务失败同样触发闸门，禁止 success 回写
-                        _g_sig = str(result)
-                        if any(_k in _g_sig for _k in ("logged_in: false", "error_code=NEED_LOGIN", "status=error",
-                                                       "执行失败", "执行异常", "工具执行异常", "凭证操作未完成",
-                                                       "已拒绝执行", "超时", "需扫码登录")):
+                        if is_failed_tool_result(result):
                             _round_failed = True
-                            _failed_tool_notes.append(f"{tool_name} 返回失败: {_g_sig[:160]}")
+                            _failed_tool_notes.append(f"{tool_name} 返回失败: {str(result)[:160]}")
                         results.append({
                             "tool_call_id": tc.get("id", f"guard_{len(results)}"),
                             "output": str(result),
@@ -2605,7 +2155,7 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                         # [技能库自愈] 守卫轮：工具返回错误串也做检索
                         if _pending_skill_guides is None:
                             _rs = str(result)
-                            if len(_rs) < 300 and any(_k in _rs for _k in ("失败", "错误", "异常", "超时", "error", "Error", "ERROR", "234011")) and not _is_aup_business_error(_rs):
+                            if is_short_tool_error(result) and not _is_aup_business_error(_rs):
                                 try:
                                     _skill_guides = _query_skill_base(_rs)
                                     if _skill_guides:
@@ -2723,7 +2273,7 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
             # [阅后即焚] 画图/重型任务（代码/坐标数据可达几万字）：执行完毕即物理清空本轮上下文，
             # 避免污染下一次闲聊
             logger.info("BURN_PROBE tool=%s", tool_name)
-            if tool_name in ("render_python_code", "draw_math_functions", "draw_geometric_shapes"):
+            if is_art_burn_tool(tool_name):
                 _art_burn = True
                 logger.info("[阅后即焚] 画图工具 %s 执行完毕，本轮上下文将在交付后物理清空", tool_name)
             tool_ledger.record(tool_name, args, result, turn_id=turn_id,
@@ -2780,6 +2330,10 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
             logger.warning("[TOOL_RECEIPTS] 最终回复与账本不一致，已追加真实收据")
             final_reply = final_reply.rstrip() + _receipt_correction
 
+        # 先净化/校验最终回复，再把最终版本写入历史，避免原始 XML/工具调用片段污染上下文
+        final_reply = await _finalize_with_guard(
+            final_messages, final_reply, tool_calls, tool_results, model=chosen_model
+        )
         if _art_burn:
             # [阅后即焚] 画图/重型任务（主循环路径）：本轮指令/工具/代码/坐标仅存在于本轮内存，
             # 收尾不写入历史，让下一轮闲聊保持干净（"刚才画了什么"应当失忆）
@@ -2791,21 +2345,20 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
         # ===== 情景记忆落盘（MemoryCenter 统一封装） =====
         MemoryCenter.flush_episodic(key)
 
-        return await _finalize_with_guard(final_messages, final_reply, tool_calls, tool_results)
+        return final_reply
 
     # ===== 非工具路径：保存本轮对话到历史（MemoryCenter 唯一出入口） =====
     _flush_failed_notes()
     # 通道错误先翻译成人话，避免把 “API HTTP 错误 403…” 写进长期记忆
     reply = _humanize_model_error(reply, strategy)
+    # 先净化/校验最终回复，再写入历史，避免原始 XML/工具调用片段污染上下文
+    reply = await _finalize_with_guard(messages, reply, model=chosen_model)
     MemoryCenter.append_message(key, "user", prompt)
     MemoryCenter.append_message(key, "assistant", reply)
     MemoryCenter.trim(key, MAX_HISTORY * 2)
 
     # ===== 情景记忆落盘（MemoryCenter 统一封装） =====
     MemoryCenter.flush_episodic(key)
-
-    # ===== [Output Sanitization] 物理清洗后返回 =====
-    reply = await _finalize_with_guard(messages, reply)
 
     # ===== 知识积累逻辑（在返回之前执行） =====
     try:
@@ -2864,7 +2417,7 @@ async def get_ai_response(
             continue
         func = info["func"]
         params_desc = info.get("params_desc", {})
-        schema = build_tool_schema(name, func, params_desc)
+        schema = build_tool_schema(name, func, params_desc, info.get("description", ""))
         tools_schema.append(schema)
 
     # ===== 修改点：web 端默认使用 tool 策略 =====
@@ -2901,7 +2454,7 @@ async def submit_tool_results(user_id: str, tool_results: list) -> str:
 
     history = MemoryCenter.get_context(key)
 
-    messages = [{"role": "system", "content": MemoryCenter.build_system_prompt()}]
+    messages = [{"role": "system", "content": MemoryCenter.build_base_prompt()}]
     messages.extend(history)
 
     reply, _ = await safe_api_request(messages, tools=None)

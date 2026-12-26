@@ -85,3 +85,32 @@ def iter_records(date: str = "", session_id: str = "", keyword: str = "", limit:
             emitted += 1
             if limit and emitted >= limit:
                 return
+
+
+def contains_messages(session_id: str, messages: list) -> bool:
+    """Verify that every message has an exact raw archive copy before compaction.
+
+    The comparison is a multiset so repeated identical turns are accounted for.
+    Any read/parse failure conservatively returns False and blocks history loss.
+    """
+    from collections import Counter
+
+    def key(role, content):
+        text = content if isinstance(content, str) else str(content or "")
+        return str(role or ""), text
+
+    required = Counter(key(m.get("role"), m.get("content")) for m in messages)
+    if not required:
+        return True
+    try:
+        for rec in iter_records(session_id=session_id):
+            k = key(rec.get("role"), rec.get("content"))
+            if required.get(k, 0):
+                required[k] -= 1
+                if required[k] == 0:
+                    del required[k]
+            if not required:
+                return True
+    except Exception:
+        return False
+    return not required

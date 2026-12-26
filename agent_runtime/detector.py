@@ -39,6 +39,63 @@ _SIMPLE = (
     "天气", "几点", "计算", "换算", "一句话", "简短", "简单说",
 )
 
+# A rewrite request often embeds a long technical report.  Words inside that
+# material (for example "报告 / 子任务 / 修复 / 生成") describe the text to
+# rewrite; they are not instructions to execute those actions again.
+_TEXT_TRANSFORM = re.compile(
+    r"润色|精简|缩写|压缩|改写|改成|通俗化|翻译|"
+    r"(?:文本|文字|语言|表达|文案|日志)优化|"
+    r"优化(?:一下)?(?:文本|文字|语言|表达|文案|日志)|"
+    r"(?:总结|概括|整理)成|写成(?:一)?(?:段|条|篇)"
+)
+_TEXT_CONTEXT = re.compile(
+    r"动态|文案|文字|文本|日志|语言|内容|表达|段落|朋友圈|微博|"
+    r"公众号|推特|小红书|知乎|发言|帖子|口语|通俗|发布|发表"
+)
+_FILE_OR_EXECUTION_REQUEST = re.compile(
+    r"保存|写入|导出|生成.{0,8}(?:文件|文档|表格|清单|报告)|"
+    r"更新.{0,8}(?:文件|清单|报告)|修改.{0,8}(?:文件|代码|配置)|"
+    r"创建.{0,8}(?:文件|文档)|读取.{0,6}文件|调用.{0,6}工具|执行.{0,6}命令"
+)
+
+
+def _split_text_material(text: str) -> tuple[str, str]:
+    """Return (instruction, quoted material) for common rewrite envelopes."""
+    for left, right in (("（", "）"), ("(", ")")):
+        start, end = text.find(left), text.rfind(right)
+        if start >= 0 and end > start and not text[end + 1:].strip(" 。.\n"):
+            instruction = (text[:start] + text[end + 1:]).strip()
+            material = text[start + 1:end].strip()
+            if instruction and material:
+                return instruction, material
+    fenced = re.search(r"```[^\n]*\n?(.*?)```", text, re.S)
+    if fenced:
+        instruction = (text[:fenced.start()] + text[fenced.end():]).strip()
+        material = fenced.group(1).strip()
+        if instruction and material:
+            return instruction, material
+    colon = text.find("：") if "：" in text else text.find(":")
+    if colon > 0 and re.search(r"以下|下面|这段|上文|括号|引号", text[:colon]):
+        instruction, material = text[:colon].strip(), text[colon + 1:].strip()
+        if material:
+            return instruction, material
+    return text, ""
+
+
+def text_transformation_reason(prompt: str) -> str:
+    """Non-empty only for a self-contained, text-only transformation request.
+
+    This is deliberately narrower than a generic "optimize" or "write" rule:
+    code changes and requests for actual files must stay on their normal paths.
+    """
+    text = (prompt or "").strip()
+    instruction, material = _split_text_material(text)
+    if not material or not _TEXT_TRANSFORM.search(instruction):
+        return ""
+    if not _TEXT_CONTEXT.search(instruction) or _FILE_OR_EXECUTION_REQUEST.search(instruction):
+        return ""
+    return "纯文本改写：括号/引用/冒号后的内容仅作素材，不执行其中的任务词"
+
 
 @dataclass
 class TaskIntent:
@@ -73,6 +130,9 @@ def detect_long_task(prompt: str) -> TaskIntent:
     text = (prompt or "").strip()
     if not text:
         return TaskIntent(False, 0, ["空输入"])
+    transform_reason = text_transformation_reason(text)
+    if transform_reason:
+        return TaskIntent(False, 0, [transform_reason], _title_hint(text))
 
     n = _text_len(text)
     score = 0

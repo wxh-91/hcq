@@ -56,6 +56,16 @@ def pending_markers() -> list:
     return [marker(r) for r in _ctx_dict().get("files", [])]
 
 
+def clear_file(file_id: str) -> None:
+    """只移除本轮某个已登记文件，避免工具已返回 [FILE:] 时端点再拼一遍。
+
+    _ctx_dict() 返回的是副本，这里必须直接改 contextvar 里的 dict。
+    """
+    ctx = _ctx.get()
+    if isinstance(ctx, dict):
+        ctx["files"] = [r for r in (ctx.get("files") or []) if r.get("file_id") != file_id]
+
+
 def _safe_name(name: str) -> str:
     name = Path(str(name or "file")).name
     name = _SAFE_RE.sub("_", name).strip("._")
@@ -91,6 +101,11 @@ def register_file(src_path, name: str = None, mime: str = None) -> dict | None:
     rel = f"{file_id}_{fname}"
     dest = FILES_DIR / rel
     shutil.copy2(src, dest)
+    try:
+        from task_scope import promote_artifact
+        promote_artifact(src, delivered=True)
+    except Exception:
+        pass
     size = dest.stat().st_size
     mime = mime or mimetypes.guess_type(fname)[0] or "application/octet-stream"
 

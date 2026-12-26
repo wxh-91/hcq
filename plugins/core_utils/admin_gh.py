@@ -1,11 +1,11 @@
 from memory import Memory
-from cl import DEFAULT_ADMIN
+from cl import DEFAULT_ADMIN, is_main_admin
 
 memory = Memory()
 
 def add_admin(sender_id, new_admin):
     """添加管理员（只有主管理员可以操作）"""
-    if str(sender_id) != DEFAULT_ADMIN:
+    if not is_main_admin(sender_id):
         return "权限不足，只有主管理员可以设置管理员"
     if not new_admin.isdigit():
         return "请输入正确的账号"
@@ -18,7 +18,7 @@ def add_admin(sender_id, new_admin):
 
 def del_admin(sender_id, del_admin):
     """删除管理员（只有主管理员可以操作）"""
-    if str(sender_id) != DEFAULT_ADMIN:
+    if not is_main_admin(sender_id):
         return "权限不足，只有主管理员可以删除管理员"
     admins = memory.get("admin_list", [])
     if del_admin in admins and del_admin != DEFAULT_ADMIN:

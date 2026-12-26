@@ -65,7 +65,7 @@ def _sanitize_args(args) -> dict:
 
 
 def log_audit(tool_name: str, args, sender_id: str, result: str,
-              elapsed: float, status: str) -> None:
+              elapsed: float, status: str, decision=None) -> None:
     """
     写审计日志。
 
@@ -73,6 +73,9 @@ def log_audit(tool_name: str, args, sender_id: str, result: str,
     - "success"：执行成功
     - "failed"：执行失败
     - "denied"：权限拒绝
+
+    decision：可选的 butler 策略判定（policy.Decision.as_dict()），把
+    decision_id / policy_version / policy_mode / policy_level 落进审计日志。
     """
     try:
         try:
@@ -89,6 +92,12 @@ def log_audit(tool_name: str, args, sender_id: str, result: str,
             "elapsed": round(elapsed, 3),
             "result_preview": (result or "")[:200],
         }
+        if isinstance(decision, dict) and decision:
+            record["decision_id"] = decision.get("decision_id", "")
+            record["policy_version"] = decision.get("policy_version", "")
+            record["policy_mode"] = decision.get("mode", "")
+            record["policy_level"] = decision.get("level", "")
+            record["policy_blocked"] = bool(decision.get("blocked", False))
         for _key in ("session_id", "user_id", "turn_id"):
             if _ctx.get(_key):
                 record[_key] = _ctx[_key]

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# HCQ Repomix CLI wrapper — pinned to 1.19.0 (on-demand CLI, no resident MCP).
+# Security: secretlint/sensitive-data scan is always on; --no-security-check is rejected.
+set -euo pipefail
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SELF_DIR/.." && pwd)"
+CLI="$ROOT/tools/vendor/repomix-1.19.0/node_modules/repomix/bin/repomix.cjs"
+for arg in "$@"; do
+  case "$arg" in
+    --no-security-check|--no-security-check=*)
+      echo "hcq-repomix: --no-security-check is forbidden; secretlint scanning must remain enabled." >&2
+      exit 2
+      ;;
+  esac
+done
+if [ -x "${HCQ_NODE_BIN:-}" ]; then
+  NODE_BIN="$HCQ_NODE_BIN"
+elif command -v node >/dev/null 2>&1; then
+  NODE_BIN="$(command -v node)"
+elif [ -x /home/wxh/.local/node-v24.24.0-linux-x64/bin/node ]; then
+  NODE_BIN=/home/wxh/.local/node-v24.24.0-linux-x64/bin/node
+else
+  echo "hcq-repomix: node runtime not found" >&2
+  exit 127
+fi
+exec "$NODE_BIN" "$CLI" "$@"

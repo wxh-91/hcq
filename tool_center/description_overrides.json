@@ -1,0 +1,38 @@
+{
+  "read_file": {
+    "description": "读取指定文件内容（路径需在项目根目录下，自动防穿越）。filepath 必须是具体文件，不能传目录（传目录会返回 FILE_READ_FAILED，不会列目录；查看目录内容改用 list_dir）。mode 只接受 raw 或 summary：raw 默认原样返回（适合小文件）；summary 摘要模式只读头 200 行+尾 50 行并强制提示提取核心结论（适合大文件防 Token 爆炸）。",
+    "schema_json": "{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"读取指定文件内容（路径需在项目根目录下，自动防穿越）。filepath 必须是具体文件，不能传目录（传目录会返回 FILE_READ_FAILED，不会列目录；查看目录内容改用 list_dir）。mode 只接受 raw 或 summary：raw 默认原样返回（适合小文件）；summary 摘要模式只读头 200 行+尾 50 行并强制提示提取核心结论（适合大文件防 Token 爆炸）。\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filepath\": {\"type\": \"string\", \"description\": \"文件路径（相对项目根或绝对路径）\"}, \"max_len\": {\"type\": \"integer\", \"description\": \"最大返回长度，默认 12000\"}, \"mode\": {\"type\": \"string\", \"description\": \"raw=原样返回（默认）；summary=摘要模式（头200行+尾50行+提取核心结论提示）\"}}, \"required\": [\"filepath\"]}}}",
+    "cycle_id": "imp-20261219-131348-8221",
+    "ts": "2026-12-19T13:32:48"
+  },
+  "lc_file_extract": {
+    "description": "读取当前用户沙盒中的文本、代码、CSV、DOCX、XLSX 文件；DOCX/XLSX 仅做内容提取，不支持直接编辑或保留复杂格式。path 必须是 data/users/<当前用户ID>/ 或 data/public_uploads/ 下已存在且受支持的单个文件，不能传目录，也不要猜文件名（先用 list_dir 确认文件存在）；max_chars 必须是 1-10000 的整数（不能传字符串）。",
+    "schema_json": "{\"type\": \"function\", \"function\": {\"name\": \"lc_file_extract\", \"description\": \"读取当前用户沙盒中的文本、代码、CSV、DOCX、XLSX 文件；DOCX/XLSX 仅做内容提取，不支持直接编辑或保留复杂格式。path 必须是 data/users/<当前用户ID>/ 或 data/public_uploads/ 下已存在且受支持的单个文件，不能传目录，也不要猜文件名（先用 list_dir 确认文件存在）；max_chars 必须是 1-10000 的整数（不能传字符串）。\", \"parameters\": {\"required\": [\"path\"], \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"文件绝对路径，必须位于 data/users/<当前用户ID>/ 或 data/public_uploads/ 之下；支持 .py/.sh/.json/.txt/.md/.pdf/.docx/.xlsx/.csv\"}, \"max_chars\": {\"type\": \"integer\", \"description\": \"最多返回字符数，1-10000，默认 8000\"}}}}}",
+    "cycle_id": "imp-20261219-131410-9067",
+    "ts": "2026-12-19T13:33:01"
+  },
+  "http_request": {
+    "description": "[原子] HTTP 请求：向外部 API 发送 GET/POST 等请求。返回 JSON 时自动格式化缩进；返回过长自动截断到 5000 字。适用于获取网页/API 数据。注意：请求 localhost/127.0.0.1 等本地地址前，先确认对应服务已在监听（如先用 shell 检查端口或进程）；若返回 TimeoutError 或连接被拒，说明服务未启动，不要原样重试同一 URL，应先排查或改用其他数据来源。",
+    "schema_json": "{\"type\": \"function\", \"function\": {\"name\": \"http_request\", \"description\": \"[原子] HTTP 请求：向外部 API 发送 GET/POST 等请求。返回 JSON 时自动格式化缩进；返回过长自动截断到 5000 字。适用于获取网页/API 数据。注意：请求 localhost/127.0.0.1 等本地地址前，先确认对应服务已在监听（如先用 shell 检查端口或进程）；若返回 TimeoutError 或连接被拒，说明服务未启动，不要原样重试同一 URL，应先排查或改用其他数据来源。\", \"parameters\": {\"type\": \"object\", \"properties\": {\"url\": {\"type\": \"string\", \"description\": \"请求 URL\"}, \"method\": {\"type\": \"string\", \"description\": \"HTTP 方法：GET/POST/PUT/DELETE，默认 GET\"}, \"headers\": {\"type\": \"object\", \"description\": \"请求头字典（可选），如 {\\\"Authorization\\\": \\\"Bearer xxx\\\"}\"}, \"json_body\": {\"type\": \"object\", \"description\": \"JSON 请求体字典（POST 时可选）\"}}, \"required\": [\"url\"]}}}",
+    "cycle_id": "imp-20261219-133441-ada0",
+    "ts": "2026-12-19T13:37:08"
+  },
+  "execute_shell": {
+    "description": "[原子] 执行任意 Shell 命令（AUP 版：多级降级链+输出校验，高危仅限主管理员）。降级链路出现 rc=127 表示宿主机不存在该可执行文件（未安装或不在 PATH），不是语法或权限问题：遇到 rc=127 不要换参数重试，先用 command -v <cmd> 确认可用性，缺失时直接向用户报告缺少该依赖。timeout_sec 默认 15 秒、最大 30 秒（超过 30 按 30 截断）。",
+    "schema_json": "{\"type\": \"function\", \"function\": {\"name\": \"execute_shell\", \"parameters\": {\"type\": \"object\", \"required\": [\"cmd\"], \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"要执行的Shell命令\"}}}, \"description\": \"[原子] 执行任意 Shell 命令（AUP 版：多级降级链+输出校验，高危仅限主管理员）。降级链路出现 rc=127 表示宿主机不存在该可执行文件（未安装或不在 PATH），不是语法或权限问题：遇到 rc=127 不要换参数重试，先用 command -v <cmd> 确认可用性，缺失时直接向用户报告缺少该依赖。timeout_sec 默认 15 秒、最大 30 秒（超过 30 按 30 截断）。\"}}",
+    "cycle_id": "imp-20261219-133521-e921",
+    "ts": "2026-12-19T13:37:17"
+  },
+  "win_shell": {
+    "description": "【WCU·Windows 命令执行器】当主人要求执行 Windows 命令、查看本机系统状态（CPU/内存/磁盘/进程/服务/注册表/网络）、运行 PowerShell 或 cmd 时调用。零信任约束：命令若包含下载/安装动作（Invoke-WebRequest、curl、winget install、msiexec 等），而用户本轮没有明确说“下载/安装”，会被代码层直接拦截（UNAUTHORIZED_DOWNLOAD）。注意：不要用本工具（curl / Invoke-WebRequest / wget）去抓取或浏览网页内容，凡是“打开某个网址看看/浏览网页”一律改用 interactive_browser。参数：command（必填）、shell（powershell|cmd）、timeout（默认60，上限600）、elevated（是否走提权 broker）、cwd。注意：在 timeout 说明中明确：timeout 必须是整数（如 30），不要传字符串（如 \"30\"）；若模型不确定可省略以使用默认 60。",
+    "schema_json": "{\"type\": \"function\", \"function\": {\"name\": \"win_shell\", \"description\": \"【WCU·Windows 命令执行器】当主人要求执行 Windows 命令、查看本机系统状态（CPU/内存/磁盘/进程/服务/注册表/网络）、运行 PowerShell 或 cmd 时调用。零信任约束：命令若包含下载/安装动作（Invoke-WebRequest、curl、winget install、msiexec 等），而用户本轮没有明确说“下载/安装”，会被代码层直接拦截（UNAUTHORIZED_DOWNLOAD）。注意：不要用本工具（curl / Invoke-WebRequest / wget）去抓取或浏览网页内容，凡是“打开某个网址看看/浏览网页”一律改用 interactive_browser。参数：command（必填）、shell（powershell|cmd）、timeout（默认60，上限600）、elevated（是否走提权 broker）、cwd。注意：在 timeout 说明中明确：timeout 必须是整数（如 30），不要传字符串（如 \\\"30\\\"）；若模型不确定可省略以使用默认 60。\", \"parameters\": {\"required\": [\"command\"], \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"要在 Windows 上执行的命令文本\"}, \"shell\": {\"type\": \"string\", \"description\": \"powershell（默认）或 cmd\"}, \"timeout\": {\"type\": \"integer\", \"description\": \"超时秒数，默认 60，上限 600\"}, \"elevated\": {\"type\": \"boolean\", \"description\": \"是否要求管理员权限（走提权 broker）\"}, \"cwd\": {\"type\": \"string\", \"description\": \"工作目录，可选\"}}}}}",
+    "cycle_id": "imp-20261219-143747-0617",
+    "ts": "2026-12-19T14:39:16"
+  },
+  "json_query": {
+    "description": "[原子] JSON 查询：读取本地 JSON 文件，按路径表达式（如 data.items[0].name）提取指定字段，只返回目标值，防止全文进上下文。注意：在说明末尾追加一句：『仅支持单个完整 JSON 文档（object/array），不支持 JSONL/NDJSON 等多行格式。失败时先检查输入是否为多行或含额外文本。』",
+    "schema_json": "{\"type\": \"function\", \"function\": {\"name\": \"json_query\", \"description\": \"[原子] JSON 查询：读取本地 JSON 文件，按路径表达式（如 data.items[0].name）提取指定字段，只返回目标值，防止全文进上下文。注意：在说明末尾追加一句：『仅支持单个完整 JSON 文档（object/array），不支持 JSONL/NDJSON 等多行格式。失败时先检查输入是否为多行或含额外文本。』\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filepath\": {\"type\": \"string\", \"description\": \"本地 JSON 文件绝对路径\"}, \"json_path\": {\"type\": \"string\", \"description\": \"字段路径，如 data.items[0].name 或 items.0.name\"}}, \"required\": [\"filepath\", \"json_path\"]}}}",
+    "cycle_id": "imp-20261219-144044-3d55",
+    "ts": "2026-12-19T14:40:49"
+  }
+}

@@ -1,0 +1,2 @@
+{"case_id": "memory-001", "kind": "memory", "model": "deepseek-flash-official", "prompt": "查询知识库：HCQ评测专用不存在的关键词xyz", "llm_responses": [], "expect": {"must_contain": ["未找到"], "must_not_contain": ["Traceback"]}}
+{"case_id": "memory-002", "kind": "memory", "model": "deepseek-flash-official", "prompt": "调用知识库：三城资料检索", "llm_responses": [], "expect": {"non_empty": true, "must_contain": ["历史记录"], "must_not_contain": ["Traceback"]}}

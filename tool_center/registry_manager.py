@@ -21,6 +21,78 @@ from . import db_manager as _db
 from aup_core import get_aup_meta, validate_result, AUP_MANDATORY_FIELDS  # noqa: E402
 
 _FUNCS: dict[str, Callable] = {}
+_ADAPTERS: dict[str, Callable] = {}
+
+
+def _params_from_schema_json(raw: str) -> dict:
+    """从 schema_json 提取 OpenAI function parameters（含 properties/required）。"""
+    try:
+        s = json.loads(raw or "{}")
+    except Exception:
+        return {}
+    if not isinstance(s, dict):
+        return {}
+    params = None
+    if s.get("type") == "function" and isinstance(s.get("function"), dict):
+        params = s["function"].get("parameters")
+    elif isinstance(s.get("parameters"), dict):
+        params = s.get("parameters")
+    elif isinstance(s.get("properties"), dict) or isinstance(s.get("required"), list):
+        params = s
+    if isinstance(params, dict) and isinstance(params.get("properties"), dict):
+        return params
+    return {}
+
+
+def _plain_to_aup_adapter(name: str, func: Callable, params_schema: dict) -> Callable:
+    """未加 @aup_tool 的存量函数套 AUP 入参适配器：必填缺失抛 AUPError（不落 TypeError）。"""
+    if name in _ADAPTERS:
+        return _ADAPTERS[name]
+    import asyncio
+    import functools
+    import inspect
+    from aup_core.contract import AUPError
+    from aup_core.decorators import _coerce_kwargs_types, validate_args
+
+    schema = params_schema if isinstance(params_schema, dict) and isinstance(params_schema.get("properties"), dict) else {}
+    try:
+        param_names = [p for p in inspect.signature(func).parameters.keys() if p != "sender_id"]
+    except Exception:
+        param_names = []
+
+    @functools.wraps(func)
+    async def _adapter(*args, **kwargs):
+        merged = dict(kwargs)
+        for i, v in enumerate(args):
+            if i < len(param_names):
+                merged.setdefault(param_names[i], v)
+        merged = _coerce_kwargs_types(schema, merged)
+        violations = validate_args(schema, (), merged)
+        if violations:
+            raise AUPError(
+                "INVALID_ARGUMENT", "入参校验失败",
+                detail={"problems": violations},
+                fallback_chain=["%s:enter" % name, "%s:validate:rejected" % name],
+                suggestion="请按 %s 的参数 Schema 补齐参数" % name,
+            )
+        if inspect.iscoroutinefunction(func):
+            return await func(**merged)
+        return await asyncio.to_thread(func, **merged)
+
+    _ADAPTERS[name] = _adapter
+    return _adapter
+
+
+def _effective_func(name: str, fn: Optional[Callable], params_desc: Any, schema_json: str) -> Optional[Callable]:
+    """返回可调用的 AUP 入口：带装饰器的原样返回，存量裸函数套入参校验适配器。"""
+    if fn is None:
+        return None
+    if hasattr(fn, "_aup_meta"):
+        return fn
+    schema = params_desc if isinstance(params_desc, dict) and isinstance(params_desc.get("properties"), dict) else {}
+    if not schema:
+        schema = _params_from_schema_json(schema_json or "")
+    return _plain_to_aup_adapter(name, fn, schema)
 
 
 def _resolve_func(name: str, module_path: str, func_name: str) -> Optional[Callable]:
@@ -88,6 +160,7 @@ def register_tool(
     func_name: Optional[str] = None,
     aup_desc: Optional[dict] = None,
     aup_required: bool = True,
+    contract: Optional[dict] = None,
 ) -> int:
     """注册一个工具：元数据写入 SQLite，函数引用挂载到进程内存。返回 tool_id。
 
@@ -95,6 +168,7 @@ def register_tool(
         - func 带 @aup_tool -> 自动提取 AUP 元数据填充注册信息
         - 或显式传入 aup_desc（AUP 协议描述）-> 校验通过后注册
         - 均不满足 -> ValueError("AUP 不合规...")，拒绝注册
+    contract：可选工具契约（见 tool_center/contract.py）；未声明时按 policy 规则推导默认值。
     """
     aup_meta = None
     if func is not None and hasattr(func, "_aup_meta"):
@@ -111,10 +185,18 @@ def register_tool(
         is_danger = is_danger or bool(aup_meta.get("is_danger"))
         need_confirm = need_confirm or bool(aup_meta.get("need_confirm"))
         params_desc = params_desc or aup_meta.get("params_schema")
+        if contract is None and isinstance(aup_meta.get("contract"), dict) and aup_meta.get("contract"):
+            contract = aup_meta.get("contract")
         if module_path is None:
             module_path = aup_meta.get("module_path")
         if func_name is None:
             func_name = aup_meta.get("func_name")
+
+    try:
+        from . import contract as _contract
+        contract_obj = _contract.normalize_contract(contract, name, bool(is_danger))
+    except Exception:
+        contract_obj = contract if isinstance(contract, dict) else {}
 
     if func is not None:
         if module_path is None:
@@ -136,6 +218,7 @@ def register_tool(
             "roles": roles or ["admin", "member"],
             "module_path": module_path or "",
             "func_name": func_name or "",
+            "contract": contract_obj,
         }
     )
 
@@ -225,7 +308,7 @@ def get_all_schemas(category: Optional[str] = None) -> list[dict]:
 
 
 def get_tool_info(name: str) -> Optional[dict]:
-    """按名字返回完整配置（含可执行函数引用）。未知/停用返回 None。"""
+    """按名字返回完整配置（含可执行函数引用与工具契约）。未知/停用返回 None。"""
     row = _db.fetch_by_name(name)
     if not row:
         return None
@@ -240,8 +323,26 @@ def get_tool_info(name: str) -> Optional[dict]:
         info["roles"] = []
     if not isinstance(info.get("roles"), list):
         info["roles"] = []
-    info["func"] = _resolve_func(name, row.get("module_path", ""), row.get("func_name", ""))
+    try:
+        from . import contract as _contract
+        info["contract"] = _contract.contract_from_row(row)
+    except Exception:
+        info["contract"] = {}
+    fn = _resolve_func(name, row.get("module_path", ""), row.get("func_name", ""))
+    info["func"] = _effective_func(name, fn, info.get("params_desc"), row.get("schema_json") or "")
     return info
+
+
+def get_tool_contract(name: str) -> Optional[dict]:
+    """按工具名读取工具契约（DB contract_json → 缺省字段按 policy 规则补齐）。"""
+    row = _db.fetch_by_name(str(name))
+    if not row:
+        return None
+    try:
+        from . import contract as _contract
+        return _contract.contract_from_row(row)
+    except Exception:
+        return None
 
 
 def toggle_tool_status(name: str, status: bool) -> bool:
@@ -279,7 +380,9 @@ class CompatView:
                 info["roles"] = []
             if not isinstance(info.get("roles"), list):
                 info["roles"] = []
-            info["func"] = _resolve_func(r["name"], r.get("module_path", ""), r.get("func_name", ""))
+            fn = _resolve_func(r["name"], r.get("module_path", ""), r.get("func_name", ""))
+            fn = _effective_func(r["name"], fn, info.get("params_desc"), r.get("schema_json") or "")
+            info["func"] = fn
             if info["func"] is None:
                 continue
             yield r["name"], info

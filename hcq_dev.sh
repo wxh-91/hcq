@@ -2,7 +2,7 @@
 # HCQ-Core WSL 开发启动器（单用户 8083）
 #
 # 职责：
-#   - 只覆盖 WSL 侧四端口：8083 网关、8082 后端、8085 KULA、8086 健康聚合。
+#   - 只覆盖 WSL 侧四端口：8083 网关、18082 后端、8085 KULA、8086 健康聚合。
 #   - 启动时接管已在监听的本项目服务（默认）；Ctrl+C / --stop 回收全部托管进程及其子进程。
 #   - 前台实时打印 dz.log / uvicorn.log / kula.log / health.log；默认过滤 5 秒轮询噪音。
 #   - 不启动 3080 前端、不启动 Windows 通知器/局域网广播；那些属于 start_all.ps1。
@@ -59,8 +59,9 @@ done
 
 [ -d "$ROOT" ] || die "项目根目录不存在：$ROOT"
 [ -d "$OPS" ] || die "缺少 ops 目录：$OPS"
-if [ "$MODE" != "status" ] && [ "$MODE" != "models" ] && [ "$(id -u)" -ne 0 ]; then
-  die "请以 root 运行：wsl -d Ubuntu -u root -- bash ${ROOT}/hcq_dev.sh $*"
+if [ "$MODE" != "status" ] && [ "$MODE" != "models" ] && [ "$(id -u)" -eq 0 ]; then
+  printf '[hcq_dev %s] 错误：当前是 root。请改用 wxh 运行（不要用 root 启动，避免端口冲突及日志/数据库归属 root 所有）。\n' "$(date '+%H:%M:%S')" >&2
+  exit 1
 fi
 
 say() {
@@ -115,7 +116,7 @@ proc_matches() {
 service_ports() {
   case "$1" in
     gateway) echo 8083 ;;
-    backend) echo 8082 ;;
+    backend) echo 18082 ;;
     monitor) echo "8085 8086" ;;
   esac
 }
@@ -364,7 +365,7 @@ do_stop() {
     fi
   done
   if [ "$any" -eq 0 ]; then
-    say "没有发现本项目在跑的 WSL 服务（端口 8082/8083/8085/8086 均无匹配进程）"
+    say "没有发现本项目在跑的 WSL 服务（端口 18082/8083/8085/8086 均无匹配进程）"
   else
     say "全部托管服务已回收"
   fi
@@ -486,7 +487,7 @@ start_live_logs() {
 
 status_all() {
   local name port pid addr rss owner owned_any
-  local -a rows=("gateway 8083" "backend 8082" "monitor 8085" "monitor 8086")
+  local -a rows=("gateway 8083" "backend 18082" "monitor 8085" "monitor 8086")
 
   echo
   echo "==== HCQ-Core WSL 四端口 ===="
@@ -518,7 +519,7 @@ status_all() {
     fi
   done
   echo
-  if port_up 8083 && port_up 8082 && port_up 8085 && port_up 8086; then
+  if port_up 8083 && port_up 18082 && port_up 8085 && port_up 8086; then
     return 0
   fi
   return 1
@@ -532,12 +533,15 @@ probe_models() {
 import concurrent.futures as cf
 import json
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.request
 
-with open("/home/wxh/robot/models.json", "r", encoding="utf-8") as fh:
-    cfg = json.load(fh)
+sys.path.insert(0, "/home/wxh/robot")
+from models_store import load_models_doc
+
+cfg = load_models_doc()  # 统一读取 models.yaml（兼容旧 models.json），自动合并 provider 配置/密钥
 
 ctx = ssl.create_default_context()
 
@@ -576,11 +580,12 @@ items = list((cfg.get("models") or {}).items())
 with cf.ThreadPoolExecutor(max_workers=8) as pool:
     results = list(pool.map(probe, items))
 
+print("默认模型: %s" % cfg.get("default_model"))
 print("%-28s %-6s %-7s %s" % ("模型", "状态", "耗时", "摘要"))
 for name, status, cost, note in results:
     print("%-28s %-6s %6.1fs %s" % (name, status, cost, note))
 PY
-  say "探测 models.json 中的模型（每个一次最小请求）..."
+  say "探测 models.yaml 中的模型（每个一次最小请求）..."
   "$py" "$tmp"
   rm -f "$tmp"
 }
@@ -625,7 +630,7 @@ else
   say "已跳过 8083 portproxy 刷新（--no-forward）"
 fi
 
-start_service backend "$OPS/start_backend.sh" 8082 60
+start_service backend "$OPS/start_backend.sh" 18082 60
 
 if [ "$DO_MONITOR" -eq 1 ]; then
   start_monitor_service

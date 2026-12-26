@@ -44,9 +44,14 @@ def main() -> int:
     kwargs = req.get("kwargs") or {}
     sender_id = str(req.get("sender_id") or "")
 
+    identity = req.get("identity") if isinstance(req.get("identity"), dict) else {}
     try:
         from plugins.core_utils.trust import set_request_context, set_runtime
-        set_request_context(host="127.0.0.1", role="admin", user_id=sender_id)
+        _uid = str(identity.get("user_id") or "").strip()
+        _role = str(identity.get("role") or "admin")
+        _explicit = bool(identity.get("explicit"))
+        # P1：父进程显式透传身份时严格按它（即使为空=未识别身份）；未透传（shadow/旧调用）沿用旧 sender_id 兜底
+        set_request_context(host="127.0.0.1", role=_role, user_id=(_uid if _explicit else (_uid or sender_id)))
         set_runtime(sender_id)
     except Exception:
         pass

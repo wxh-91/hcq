@@ -38,7 +38,10 @@ class RemoteTool:
         }
 
     async def ainvoke(self, args: Any) -> str:
+        from . import identity
+
         payload = {"name": self.name, "args": args if isinstance(args, dict) else {}}
+        payload.update(identity.payload_fields())
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             resp = await client.post(self._base + "/call", json=payload)
             data = resp.json()

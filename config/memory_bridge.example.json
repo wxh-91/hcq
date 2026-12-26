@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "dsh_mnemon_dir": "~/.mnemon",
+  "poll_interval_sec": 15,
+  "max_state_lines": 8,
+  "max_user_md_bytes": 4096
+}

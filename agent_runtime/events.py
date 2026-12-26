@@ -25,14 +25,20 @@ def _clip(text, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def scrub(text) -> str:
-    """Redact keys/tokens before a work-log line can reach the browser."""
+def scrub(text, *, guard: bool = True) -> str:
+    """Redact keys/tokens before a work-log line reaches the browser; non-thinking lines also pass reply_guard."""
     text = "" if text is None else str(text)
     try:
         from plugins.core_utils.log_redact import redact
         text = redact(text)
     except Exception:
         pass
+    if guard:
+        try:
+            from plugins.core_utils.reply_guard import guard_event
+            text = guard_event(text)
+        except Exception:
+            pass
     return _clip(text, _MAX_DETAIL)
 
 
@@ -67,10 +73,11 @@ class EventBus:
     def publish(self, task_id: str, kind: str, summary: str, *, sub_id: str = "",
                 detail: str = "", tool: str = "", status: str = "", level: str = "info",
                 meta: Optional[dict] = None) -> dict:
+        _guard = kind != "thinking"
         event = store.append_event(
             task_id, sub_id=sub_id, kind=kind, level=level,
-            summary=_clip(scrub(summary), _MAX_SUMMARY),
-            detail=scrub(detail), tool=str(tool or ""), status=str(status or ""),
+            summary=_clip(scrub(summary, guard=_guard), _MAX_SUMMARY),
+            detail=scrub(detail, guard=_guard), tool=str(tool or ""), status=str(status or ""),
             meta=meta or {},
         )
         self._push(task_id, event)

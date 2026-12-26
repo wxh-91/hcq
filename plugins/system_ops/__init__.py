@@ -170,6 +170,40 @@ async def insert_line(filepath: str, line_num: int, new_content: str) -> str:
 
 
 @aup_tool(
+    name="list_dir",
+    description="列出目录内容（只读）：返回名称、类型（DIR/FILE）及大小，先看目录再读文件",
+    category="file",
+    is_danger=False,
+    params_schema={
+        "required": [],
+        "properties": {
+            "filepath": {"type": "string", "description": "目录路径（相对项目根或绝对路径，默认 .）"},
+            "max_entries": {"type": "integer", "description": "最多返回多少条，默认 200"},
+        },
+    },
+    suggestion_hint="列目录失败，请确认目录存在且权限足够",
+)
+async def list_dir(filepath: str = ".", max_entries: int = 200) -> str:
+    return await wj.list_dir(filepath, max_entries)
+
+
+@aup_tool(
+    name="delete_file",
+    description="删除指定文件（危险操作；只删单个文件不删目录，删除前保留 .bak）",
+    category="file",
+    is_danger=True,
+    params_schema={
+        "required": ["filepath"],
+        "properties": {
+            "filepath": {"type": "string", "description": "要删除的文件路径"},
+        },
+    },
+    suggestion_hint="删除文件失败，请确认路径存在且权限足够",
+)
+async def delete_file(filepath: str) -> str:
+    return await wj.delete_file(filepath)
+
+@aup_tool(
     name="system_status",
     description="查看系统状态（CPU、内存、磁盘、运行时长、系统版本）",
     category="system",

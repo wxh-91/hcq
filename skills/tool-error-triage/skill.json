@@ -1,0 +1,30 @@
+{
+  "api_version": "1.0",
+  "id": "tool-error-triage",
+  "version": "1.0.0",
+  "title": "工具执行报错通用排查",
+  "summary": "工具返回错误时按参数、依赖、复现、修复验证的顺序排查；仅提供建议，不扩大权限。",
+  "mode": "advisory",
+  "status": "active",
+  "owner": "hcq-core",
+  "scope": {
+    "capabilities": ["tool:*"],
+    "keywords": ["工具报错", "执行失败", "AUPError", "TypeError", "参数错误", "工具超时"]
+  },
+  "principles": [
+    "先保留报错全文与工具名/参数线索，不猜测成功。",
+    "只在当前任务授权和已有工具允许范围内排查，不能因排错申请扩权。",
+    "修改后必须用同一入口复现验证，不能只看静态代码。"
+  ],
+  "steps": [
+    "记录工具名、关键参数、错误码/异常摘要与 trace 标识。",
+    "核对参数名、类型与注册 schema 是否一致，优先修正入参。",
+    "检查依赖服务、文件路径与权限边界是否满足。",
+    "用最小步骤复现并定位，修复后重新执行同一验证。"
+  ],
+  "acceptance": ["同一工具调用返回成功回执，或明确给出未达成的可验证原因。"],
+  "failure_branches": ["重试两次仍失败时停止自动尝试，保留现场并说明需要人工处理的原因。"],
+  "compatibility": {"skill_api": ">=1.0,<2.0"},
+  "source": {"type": "migrated_legacy_knowledge", "ref": "knowledge.db:skill_base:3"},
+  "tags": ["troubleshooting", "advisory"]
+}

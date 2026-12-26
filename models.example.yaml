@@ -1,0 +1,125 @@
+# ============================================================================
+#  HCQ 模型配置文件（唯一可编辑源 / 唯一模型真相源）
+# ----------------------------------------------------------------------------
+#  文件：/home/wxh/robot/models.yaml        权限：0600（内含 API 密钥，禁止外传）
+#  读取顺序：HCQ_MODELS_FILE 环境变量 -> models.yaml -> models.yml -> models.json
+#  热更新：改完本文件即生效（后端按 mtime 自动重载，网关、DSH 前端均动态跟随），
+#          不需要重启服务，也不需要在前端/DSH 配置里写死模型名。
+#
+#  三段结构：
+#    1) providers   —— 中转站 / 官方站：base_url、api_keys、默认 timeout 等。
+#    2) models      —— 真实模型 ID（= 后端路由键）：只写 provider 引用与上游 model 名。
+#    3) role_aliases —— 岗位名/旧模型名 -> 真实模型 ID 的兼容映射（仅兼容，不是第二套路由）。
+#
+#  新增中转站：在 providers 下加一段（填 base_url 与 api_keys），再到 models 里引用它。
+#  新增模型： 在 models 下加一个键（键名就是前端可见的真实模型 ID），写 provider + model。
+#  切换默认： 只改 default_model 为 models 中已存在的真实模型 ID。
+#  改完保存即可；若 YAML 语法错误或引用不存在的模型，后端会保留上一份有效配置并告警，
+#  在 /v1/models 的 config_error 字段可见，不会偷偷回退到硬编码模型。
+# ============================================================================
+
+schema_version: 2
+version: "r18-model-first"
+
+# 当前默认模型：必须是下面 models 中已启用的真实模型 ID（或能被 role_aliases 解析到）。
+# 日常 / QQ 私聊与群聊 / 短任务 / 单工具执行 -> deepseek-flash-official（官方 Flash）
+# 长时间多步规划、持续决策、一次性超大文本且高准确率要求 -> deepseek-v4-pro-official（官方 Pro）
+default_model: deepseek-flash-official
+
+# 关闭静默兜底：模型失败就如实报错，绝不偷偷切到别的模型（R18 口径，保持不变）。
+auto_model_fallback: false
+
+# ============================================================================
+#  一、providers：中转站 / 官方站（存放 base_url 与密钥；密钥只在文件内，禁止提交仓库）
+# ============================================================================
+providers:
+  # ---- DeepSeek 官方直连：优点=高速、稳定；定位=长时间工作流与日常默认 ----
+  deepseek:
+    display_name: "api.deepseek.com"       # 展示名（前端/日志里看到的来源）
+    comment: "DeepSeek 官方直连：高速、稳定，作为长时间工作流底座；仅两个最新模型：Flash(日常默认) / Pro(长任务、超大文本高准确率)。"
+    base_url: "https://api.deepseek.com"
+    api_keys:
+      - "<DEEPSEEK_API_KEY>"
+    timeout: 600
+    supports_tools: true
+    no_key_cooldown: true
+
+  # ---- A6 API 中转站：极致性价比池（低价渠道优先按价格分流，适合大批量任务）----
+  a6:
+    display_name: "a6api.vip"
+    comment: "A6 API 中转站｜极致性价比池：低价渠道优先按价格分流，适合大批量、低风险、短工具调用任务。"
+    base_url: "https://a6api666.top/v1"
+    api_keys:
+      - "<A6_API_KEY>"
+    timeout: 240
+    supports_tools: true
+
+  # ---- Seed API 中转站：workbuddy 反代分组（该密钥只能调用本分组内模型）----
+  seed:
+    display_name: "models.codeseed.top"
+    comment: "Seed API 中转站｜workbuddy 反代分组：低成本 DeepSeek Flash 备选，用于批量或 A6 异常时备用执行。"
+    base_url: "https://models.codeseed.top/v1"
+    api_keys:
+      - "<SEED_API_KEY>"
+    timeout: 240
+    supports_tools: true
+
+# ============================================================================
+#  二、models：真实模型 ID（唯一路由依据；键名 = 前端/API 模型名 = 日志里的 id）
+# ----------------------------------------------------------------------------
+#  provider 引用上面 providers 的键；provider 的 base_url/api_keys/timeout 会自动合并进来。
+#  下面的 timeout / supports_tools 如与 provider 不同，可就地覆盖。
+# ============================================================================
+models:
+  # ---- 官方 Flash：默认模型；日常/QQ/短任务/单工具/总结 ----
+  deepseek-flash-official:
+    provider: deepseek
+    model: deepseek-flash                 # 发给上游的真实模型名
+    comment: "DeepSeek 官方直连（V4.1-Flash，1M 上下文，支持工具/图片输入）；长任务执行与总结默认走这里。"
+
+  # ---- 官方 Pro：长任务规划、持续多步决策、一次性超大文本高准确率 ----
+  deepseek-v4-pro-official:
+    provider: deepseek
+    model: deepseek-v4-pro
+    comment: "DeepSeek 官方直连（V4-Pro，1M 上下文）；长任务规划默认走这里。"
+
+  # ---- A6 性价比池模型 ----
+  gpt-6.3-astra:
+    provider: a6
+    model: gpt-6.3-astra
+    comment: "A6 API 中转站｜极致性价比池（低价渠道优先按价格分流，适合大批量任务）。批量/短任务/低风险工具调用优先；不作为 Pro 的默认替代，仅在规划已明确时执行。"
+
+  # ---- Seed（workbuddy 反代分组）模型 ----
+  deepseek-v4.1-flash-1214:
+    provider: seed
+    model: deepseek-v4.1-flash-1214
+    comment: "Seed API 中转站（workbuddy 反代分组，权限仅该分组）；模型 deepseek-v4.1-flash-1214。低成本 DeepSeek flash 备选，用于批量或 A6 通道异常时的备用执行。"
+
+# ============================================================================
+#  三、role_aliases：岗位名 / 旧模型名 -> 真实模型 ID（仅兼容映射）
+# ----------------------------------------------------------------------------
+#  规则：只做名字翻译，不改变“前端选哪个模型就用哪个模型”的路由原则；
+#        新增模型后无需在这里登记；旧名字想保留兼容就在这里加一行。
+# ============================================================================
+role_aliases:
+  # 岗位名 -> 模型
+  "chat": "deepseek-flash-official"
+  "tool": "deepseek-flash-official"
+  "fallback": "gpt-6.3-astra"
+  "large_planner": "deepseek-v4-pro-official"
+  "large_executor": "deepseek-flash-official"
+  "large_summarizer": "deepseek-flash-official"
+  "divine": "gpt-6.3-astra"
+  "deepseek-flash": "deepseek-flash-official"
+  "seed": "deepseek-v4.1-flash-1214"
+  "codeseed": "deepseek-v4.1-flash-1214"
+  "deepseek-v4.1-flash-1017": "gpt-6.3-astra"
+  "gpt-6.2-sol": "gpt-6.3-astra"
+  "gpt-5.6-luna": "gpt-6.3-astra"
+  "qwen3.6-35b-a3b": "deepseek-flash-official"
+  "DeepSeek-V4-Pro": "deepseek-v4-pro-official"
+  "deepseek-v4-pro": "deepseek-v4-pro-official"
+  "deepseek-v4-flash-0731": "deepseek-flash-official"
+  "deepseek-v4.1-flash-1214-codeseed": "deepseek-v4.1-flash-1214"
+  "web-deepseek": "deepseek-flash-official"
+  "web_deepseek": "deepseek-flash-official"

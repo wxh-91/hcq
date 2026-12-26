@@ -230,6 +230,7 @@ def aup_tool(
     version: str = "1.0.0",
     need_confirm: bool = False,
     suggestion_hint: str = "",
+    contract: Optional[dict] = None,
 ):
     """AUP 工具装饰器。用法：
 
@@ -239,6 +240,8 @@ def aup_tool(
             category="system",
             is_danger=True,
             params_schema={"required": ["cmd"], "properties": {"cmd": {"type": "string"}}},
+            contract={"idempotent": False, "reversible": False, "impact": "external",
+                      "cost": "high", "precondition": "确认命令内容与执行范围"},
         )
         async def execute_shell(cmd: str) -> ...:
             ...
@@ -257,6 +260,7 @@ def aup_tool(
             "module_path": fn.__module__,
             "func_name": fn.__name__,
             "aup": True,
+            "contract": dict(contract) if isinstance(contract, dict) else {},
         }
 
         @functools.wraps(fn)

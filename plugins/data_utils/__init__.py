@@ -19,6 +19,7 @@ _ROOT = os.environ.get("PROJECT_ROOT") or os.path.dirname(os.path.dirname(os.pat
 
 
 import difflib
+import glob
 import json
 import logging
 import os
@@ -38,73 +39,9 @@ MAX_RESP = 5000  # 返回截断上限
 SECRETS_DIR = _ROOT + "/secrets"
 
 
-def _clip(text: str, limit: int = MAX_RESP) -> str:
-    """截断超长输出，防止上下文爆炸"""
-    if len(text) <= limit:
-        return text
-    return text[:limit] + f"\n…（输出过长已截断，省略 {len(text) - limit} 字）…"
-
-
-def _redact(text: str, creds: dict) -> str:
-    """凭证净化：返回文本中出现任一凭证值 → 替换为 [REDACTED]，双保险防泄漏"""
-    if not creds:
-        return text
-    out = text
-    for v in creds.values():
-        if isinstance(v, str) and len(v) >= 4 and v in out:
-            out = out.replace(v, "[REDACTED]")
-    return out
-
-
-def _parse_headers(headers) -> dict:
-    """把模型传入的 headers 归一化为 dict。
-
-    兼容三种形态：
-      1. dict 原样返回；
-      2. JSON 字符串（'{"User-Agent": "..."}'）-> json.loads；
-      3. 原始文本头（'User-Agent: xxx\nReferer: yyy'）-> 逐行按 'Key: Value' 解析。
-    解析失败返回空 dict，避免类型不符把整个请求拦在校验层。
-    """
-    if headers is None:
-        return {}
-    if isinstance(headers, dict):
-        return headers
-    if isinstance(headers, str):
-        t = headers.strip()
-        if not t:
-            return {}
-        if t.startswith("{"):
-            try:
-                obj = json.loads(t)
-                if isinstance(obj, dict):
-                    return {str(k): str(v) for k, v in obj.items()}
-            except (json.JSONDecodeError, ValueError):
-                pass
-        out = {}
-        for line in t.splitlines():
-            line = line.strip()
-            if not line or ":" not in line:
-                continue
-            k, _, v = line.partition(":")
-            k, v = k.strip(), v.strip()
-            if k:
-                out[k] = v
-        return out
-    return {}
-
-
-def _load_headers(profile: str):
-    """读 secrets/{profile}_headers.json；返回 (headers_dict 或 None, 错误信息)"""
-    p = os.path.join(SECRETS_DIR, f"{profile}_headers.json")
-    if not os.path.exists(p):
-        return None, "凭证不存在：secrets/%s_headers.json 未找到（可向主人索要该凭证）" % profile
-    try:
-        with open(p, encoding="utf-8") as f:
-            return json.load(f), ""
-    except json.JSONDecodeError as e:
-        return None, "凭证解析失败（%s）" % e
-    except Exception as e:
-        return None, "凭证读取失败：%s" % type(e).__name__
+from plugins.data_utils._helpers import (
+    _clip, _redact, _parse_headers, _load_headers, _navigate, _recommend,
+)
 
 
 @aup_tool(
@@ -218,20 +155,6 @@ async def text_diff(text_a: str, text_b: str) -> str:
     if not out:
         return "差异为空"
     return "差异结果（%d 行）：\n%s" % (len(out), "\n".join(out[:80]))
-
-
-def _navigate(obj, path: str):
-    """按路径表达式导航 JSON：data.items[0].name / items.0.name 两种写法都支持"""
-    tokens = re.findall(r"[^.\[\]]+|\[\d+\]", path)
-    cur = obj
-    for tok in tokens:
-        if tok.startswith("["):
-            cur = cur[int(tok[1:-1])]
-        elif tok.isdigit():
-            cur = cur[int(tok)]
-        else:
-            cur = cur[tok]
-    return cur
 
 
 @aup_tool(
@@ -367,7 +290,7 @@ def _run_win_auth(mode: str, url: str, profile: str) -> str:
     storage_state 统一存 Windows 侧 C:/Users/Public/cred_states\{profile}_state.json。
     """
     profile = _PROFILE_ALIASES.get(profile, profile)
-    win_py = "/mnt/c/Users/Admin（无密码）/AppData/Local/Programs/Python/Python314/python.exe"
+    win_py = os.environ.get("HCQ_WIN_PYTHON") or next(iter(sorted(glob.glob("/mnt/c/Users/*/AppData/Local/Programs/Python/Python314/python.exe"))), "/mnt/c/Users/Public/AppData/Local/Programs/Python/Python314/python.exe")
     script = r"C:\Users\Public\win_auth_runner.py"
     # 兼容旧版：WSL secrets 里已存的 state 先同步到 Windows 侧
     if mode == "fetch":
@@ -662,24 +585,6 @@ async def web_security_audit(url: str) -> str:
         "recommendations": _recommend(_findings),
     }
     return json.dumps(_report, ensure_ascii=False)
-
-
-def _recommend(findings):
-    _cats = {f.get("category") for f in findings}
-    _rec = []
-    if "info_leak" in _cats:
-        _rec.append("删除/禁止访问泄露的敏感文件（.git、.env、备份、配置），并在 Web 服务器层屏蔽点号开头与常见备份扩展名")
-    if "security_headers" in _cats:
-        _rec.append("补充 Content-Security-Policy、X-Frame-Options、HSTS、X-Content-Type-Options 等安全响应头")
-    if "cors" in _cats:
-        _rec.append("收紧 CORS：固定允许来源白名单，禁止反射任意 Origin 与通配符，且不随行 Allow-Credentials")
-    if "injection" in _cats:
-        _rec.append("对输入做参数化查询与输出编码（XSS 转义/SQL 参数绑定），部署 WAF 并禁止把数据库错误回显给客户端")
-    if "dir_scan" in _cats:
-        _rec.append("收敛/隐藏非必要可访问路径（admin/api/backup 等），对管理后台增加访问控制")
-    if not _rec:
-        _rec.append("未发现明显高风险项，建议持续保持安全头与访问控制基线")
-    return _rec
 
 
 # ===== [Web Security Audit] 注册入库（AI 工具列表可见） =====

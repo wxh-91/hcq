@@ -34,6 +34,7 @@ class GraphContext(TypedDict, total=False):
     session_id: str
     turn_id: str
     user_id: str
+    role: str
     max_rounds: int
     allow_shell: bool
     # 会话日志来源标记：chat=真实前端 / engine=命令行自测 / shadow=影子对比

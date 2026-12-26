@@ -7,6 +7,10 @@
 # 所以请在你自己常驻的终端里执行 start；终端关掉，服务就跟着退出。
 set -u
 cd /home/wxh/robot || exit 1
+if [ "$(id -u)" -eq 0 ] && [ "${1:-status}" != "status" ] && [ "${1:-status}" != "logs" ]; then
+  echo "[hcq_engine] 错误：当前是 root。请改用 wxh 运行（不要用 root 启动）。" >&2
+  exit 1
+fi
 RUN=workspace/engine
 mkdir -p "$RUN"
 TOOL_PID="$RUN/toolhost.pid"
@@ -22,6 +26,7 @@ start_one() {  # $1=name $2=pidfile $3=log $4...=cmd
     echo "$name already running (pid $(cat "$pidfile"))"
     return 0
   fi
+  : > "$log"
   nohup "$@" >>"$log" 2>&1 &
   echo $! >"$pidfile"
   sleep 1

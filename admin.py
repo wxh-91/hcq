@@ -100,18 +100,76 @@ async def query_knowledge(keyword: str) -> str:
         lines.append(f"  时间：{r['created_at']}")
     return "\n".join(lines)
 
-async def recall_conversation(keyword: str) -> str:
-    """检索今天的历史对话内容（含闲聊、工具调用、工具结果）"""
-    results = MemoryCenter.recall_long_term(keyword, limit=20)
-    if not results:
-        return f"今天没有找到与「{keyword}」相关的对话记录"
-    lines = [f"找到 {len(results)} 条相关记录："]
-    for r in results:
-        content = r.get("content", "")
-        if len(content) > 200:
-            content = content[:200] + "..."
-        lines.append(f"[{r.get('ts', '')}] {r.get('role', '')}: {content}")
-    return "\n".join(lines)
+async def recall_conversation(keyword: str, date: str = "", session_id: str = "",
+                              limit: int = 8, full: bool = False) -> str:
+    """检索滚动摘要、跨日无损原文和长期记忆。
+
+    date 为 YYYY-MM-DD，留空搜索全部日期；session_id 留空搜索全部会话。
+    full=True 时原文命中不做截断（为避免上下文膨胀，最多返回 3 条）。
+    """
+    kw = str(keyword or "").strip()
+    if not kw:
+        return "请提供检索关键词"
+    limit = max(1, min(int(limit or 8), 20))
+    if full:
+        limit = min(limit, 3)
+    items = []
+    seen = set()
+
+    def add(kind: str, ts: str, sid: str, role: str, content: str) -> None:
+        content = str(content or "")
+        marker = (kind, content)
+        if not content or marker in seen or len(items) >= limit:
+            return
+        seen.add(marker)
+        items.append({"kind": kind, "ts": ts, "session_id": sid,
+                      "role": role, "content": content})
+
+    try:
+        summaries = knowledge_db.search_conversation_summaries(
+            kw, session_id=str(session_id or ""), limit=limit,
+        )
+        for r in summaries:
+            add("滚动摘要", str(r.get("created_at") or ""),
+                str(r.get("session_id") or ""), "summary", r.get("summary"))
+    except Exception as e:
+        logger.warning("[recall_conversation] 滚动摘要检索失败: %s", e)
+    if len(items) < limit:
+        try:
+            from plugins.core_utils import conversation_log
+            records = conversation_log.iter_records(
+                date=str(date or "").strip() or None,
+                session_id=str(session_id or "").strip() or None,
+                keyword=kw, limit=limit * 2,
+            )
+            for rec in records:
+                add("无损原文", str(rec.get("ts") or ""),
+                    str(rec.get("session_id") or ""), str(rec.get("role") or ""),
+                    rec.get("content"))
+                if len(items) >= limit:
+                    break
+        except Exception as e:
+            logger.warning("[recall_conversation] 原文检索失败: %s", e)
+    if len(items) < limit:
+        try:
+            long_hits = MemoryCenter.recall_long_term(kw, limit=limit) or []
+            for content in long_hits:
+                add("长期记忆", "", "", "memory", content)
+        except Exception as e:
+            logger.warning("[recall_conversation] 长期记忆检索失败: %s", e)
+    if not items:
+        scope = f"日期 {date}" if date else "全部日期"
+        return f"在{scope}的摘要、原文和长期记忆中，没有找到与「{kw}」相关的记录"
+    lines = [f"找到 {len(items)} 条记忆记录（原文档案不会因摘要或遗忘而删除）："]
+    for r in items:
+        content = r["content"]
+        if not full and len(content) > 500:
+            content = content[:500] + "…（需要完整原文时请使用 full=True）"
+        lines.append(
+            f"【{r['kind']}】时间 {r['ts'] or '未知'}；会话 {r['session_id'] or '长期共享'}；"
+            f"角色 {r['role']}\n{content}"
+        )
+    return "\n\n".join(lines)
 
 async def clean_media_tool(scope: str = "both") -> str:
     """清理 mp4/mp3 文件。scope 可选：downloads、robot、both"""
@@ -169,31 +227,54 @@ def get_help_text() -> str:
     lines.append("**提示**：对于大多数任务，直接描述你要做的事即可（如“读文件 cl.py”、“执行命令 ls”），AI 会自动选择合适的工具。")
     return "\n".join(lines)
 
-def build_tool_schema(tool_name: str, func, params_desc: dict) -> dict:
+def build_tool_schema(tool_name: str, func, params_desc: dict, description: str = "") -> dict:
     """用 tool-schema-builder 构建单个工具的 OpenAI Schema"""
     import inspect
     sig = inspect.signature(func)
     builder = ToolSchemaBuilder()
-    
+    # params_desc 有两种历史形态：{参数名: 描述} 和 AUP 的 {"properties": {...}}。
+    # 统一取 properties，避免 AUP 工具在模型侧只剩“参数 xxx”这种空描述。
+    props = params_desc.get("properties") if isinstance(params_desc, dict) else None
     for p_name, p in sig.parameters.items():
         if p_name == "sender_id":
             continue
-        if p.annotation == int:
-            schema = IntegerSchema(description=params_desc.get(p_name, f"参数 {p_name}"))
-        elif p.annotation == bool:
-            schema = BooleanSchema(description=params_desc.get(p_name, f"参数 {p_name}"))
+        if isinstance(props, dict) and p_name in props:
+            raw_desc = props.get(p_name)
         else:
-            schema = StringSchema(description=params_desc.get(p_name, f"参数 {p_name}"))
+            raw_desc = params_desc.get(p_name) if isinstance(params_desc, dict) else None
+        declared_type = None
+        if isinstance(raw_desc, dict):
+            desc = str(raw_desc.get("description") or ("参数 %s" % p_name))
+            declared_type = str(raw_desc.get("type") or "").lower()
+        else:
+            desc = str(raw_desc or ("参数 %s" % p_name))
+        if declared_type == "integer" or p.annotation == int:
+            schema = IntegerSchema(description=desc)
+        elif declared_type == "boolean" or p.annotation == bool:
+            schema = BooleanSchema(description=desc)
+        else:
+            schema = StringSchema(description=desc)
         builder.set_parameter(p_name, schema)
         if p.default == inspect.Parameter.empty:
             builder.set_required(p_name)
     
-    return (
+    schema = (
         builder.build_parameters()
         .build_function(tool_name)
         .build_tool()
         .to_schema()
     )
+    # OpenAI function calling 需要顶层 description；此前只生成了 name/parameters，
+    # 导致模型只能看到参数名而看不到工具用途（del_admin 等工具因此容易被忽略）。
+    _desc = str(description or "").strip()
+    if not _desc:
+        try:
+            _desc = str((TOOLS.get(tool_name) or {}).get("description") or "").strip()
+        except Exception:
+            _desc = ""
+    if _desc:
+        schema.setdefault("function", {})["description"] = _desc
+    return schema
 
 def _get_tool_default_desc(tool_name: str) -> str:
     """为没有文档字符串的工具提供默认描述"""
@@ -476,12 +557,26 @@ async def _run_sync_tool_isolated(tool_name: str, func, kwargs: dict, sender_id:
             "同步工具 worker 不存在：%s" % _SYNC_TOOL_WORKER,
             suggestion="请检查部署文件 tool_center/sync_tool_worker.py",
         )
+    # P1 身份透传：把父进程可信请求上下文中的身份带给隔离子进程（不来自模型参数）
+    _identity = {}
+    try:
+        from plugins.core_utils.trust import get_context
+        _ctx = get_context() or {}
+        _identity = {
+            "user_id": str(_ctx.get("user_id") or ""),
+            "role": str(_ctx.get("role") or ""),
+            # 父进程有可信请求上下文（enforce 注入）时显式下传；为空则子进程沿用旧 sender_id 兜底
+            "explicit": bool(_ctx),
+        }
+    except Exception:
+        _identity = {}
     payload = json.dumps(
         {
             "module_path": module_path,
             "func_name": func_name,
             "kwargs": kwargs,
             "sender_id": sender_id,
+            "identity": _identity,
         },
         ensure_ascii=False,
         default=str,
@@ -552,125 +647,39 @@ async def _run_sync_tool_isolated(tool_name: str, func, kwargs: dict, sender_id:
     return coerce_result(result, tool_name, [f"{tool_name}:enter", f"{tool_name}:sync_isolated:ok"])
 
 
-def _normalize_tool_args(args):
-    """[Parameter Normalization] LLM 多包一层 args/kwargs → 智能解包。
-
-    模型调用工具时偶尔把真实参数包成 {"args": {...}} / {"kwargs": "{\"...\": ...}"}
-    形态，导致 AUP 校验 required 缺失而 INVALID_ARGUMENT。规则：
-    - 仅当 args 的所有键都落在 {args, kwargs} 内（纯包裹形态）才解包；
-    - 内层值为 dict 直接提取；值为 JSON 字符串则解析后提取；
-    - 解包结果若仍是纯包裹形态，递归再拍平一层，防止双重嵌套。
-    正常调用（如 {"query": "..."}）不满足条件，原样返回。
-    """
-    if not isinstance(args, dict) or not args:
-        return args
-    keys = set(args.keys())
-    if not (keys <= {"args", "kwargs"}) or not keys:
-        return args
-    inner = {}
-    for wk in ("args", "kwargs"):
-        if wk not in args:
-            continue
-        v = args[wk]
-        if isinstance(v, dict):
-            inner.update(v)
-        elif isinstance(v, str):
-            try:
-                jv = json.loads(v)
-                if isinstance(jv, dict):
-                    inner.update(jv)
-            except Exception:
-                pass
-    if not inner:
-        return args
-    iks = set(inner.keys())
-    if iks and iks <= {"args", "kwargs"}:
-        return _normalize_tool_args(inner)
-    return inner
-
-
-# ===== [Param Align] 语义同义参数强制对齐：模型写 script / script_content 也必须能调通 =====
-_SYNONYM_GROUPS = [
-    # 执行命令类
-    ("cmd", {"command", "shell_command", "script", "script_content", "code", "cmdline",
-             "shell", "bash", "program", "exec", "command_line", "cmd_str", "script_text"}),
-    # 脚本内容类
-    ("script_content", {"script", "code", "bash", "content", "body", "script_text", "cmd"}),
-    # 路径类
-    ("filepath", {"path", "file", "file_path", "filename", "file_name", "target",
-                  "target_path", "dest", "dest_path", "save_path", "output", "out",
-                  "directory", "dir"}),
-    # 文本内容类
-    ("content", {"text", "body", "data", "value", "new_content", "contents"}),
-    # 链接类
-    ("url", {"link", "href", "video_url", "page_url", "target_url", "uri"}),
-    # 其他常见
-    ("line_num", {"line", "line_number", "lineno"}),
-    ("pattern", {"keyword", "query", "search", "regex", "needle"}),
-    ("name", {"task_name", "title", "name_str"}),
-]
-
-
-def _norm_key(k: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(k).lower())
-
-
-_SYN_LOOKUP = {}
-for _canon, _alts in _SYNONYM_GROUPS:
-    for _a in _alts:
-        _SYN_LOOKUP.setdefault(_norm_key(_a), set()).add(_canon)
-
-
-def _normalize_args(args: dict, valid_param_names: set) -> dict:
-    """按签名强制对齐参数：同名/同义/大小写下划线差异全部归一到签名参数名，避免"语义相同却报缺参"。"""
-    used, out = set(), {}
-    norm_valid = {_norm_key(n): n for n in valid_param_names}
-    for k, v in args.items():
-        nk = _norm_key(k)
-        target = norm_valid.get(nk)
-        if target is None:
-            for canon in _SYN_LOOKUP.get(nk, ()):
-                if canon in valid_param_names and canon not in out and k not in valid_param_names:
-                    target = canon
-                    break
-        if target is None:
-            out[k] = v
-        else:
-            out.setdefault(target, v)
-        used.add(k)
-    # 仍未提供的关键参数：从剩余别名里再兜一次
-    for canon, alts in _SYNONYM_GROUPS:
-        if canon in valid_param_names and canon not in out:
-            for a in sorted(alts):
-                for k, v in args.items():
-                    if _norm_key(k) == _norm_key(a):
-                        out[canon] = v
-                        break
-                if canon in out:
-                    break
-    return out
-
-
-# 全盘扫描类命令：会阻塞全局事件循环，底层直接拒绝
-_BLOCKED_SHELL_PAT = re.compile(
-    r"(?:\bfind\s+/(?:\s|$|\|)|"
-    r"\bdu\s+-[a-zA-Z]*\s*/(?:\s|$|\|)|"
-    r"\bls\s+-[a-zA-Z]*[Rr][a-zA-Z]*\s*/(?:\s|$|\|)|"
-    r"\bgrep\s+-[a-zA-Z]*[rR][a-zA-Z]*\s+[^\n|]*\s/(?:\s|$|\|)|"
-    r"\blocate\s+|"
-    r"\btar\s+-[a-zA-Z]*[cC][a-zA-Z]*[fF]\s+[^\n|]*\s/(?:\s|$|\|))"
+from admin_param_utils import (
+    _normalize_tool_args, _SYNONYM_GROUPS, _norm_key, _SYN_LOOKUP, _normalize_args, _BLOCKED_SHELL_PAT, _pick_cmd,
 )
 
-
-def _pick_cmd(args: dict) -> str:
-    for k in ("cmd", "command", "shell_command", "script", "script_content", "code", "cmdline", "shell"):
-        v = args.get(k)
-        if isinstance(v, str) and v.strip():
-            return v
-    return ""
-
-
 async def execute_tool_directly(
+    tool_name: str, args: dict, sender_id: str
+) -> str:
+    """Unified tool trace boundary; arguments stay in the existing audit ledger."""
+    from plugins.core_utils import trace, tool_ledger
+    _t0 = time.time()
+    with trace.span("tool_call", tool_name, tool=tool_name) as sp:
+        result = await _execute_tool_directly_impl(tool_name, args, sender_id)
+        status = tool_ledger.infer_status(result)
+        if str(result).startswith(("未知工具", "工具已下线", "工具加载失败", "工具不可调用",
+                                  "缺少必填参数", "参数格式错误", "参数错误", "参数值错误")):
+            status = "error"
+        if str(result).startswith(("❌", "[契约门禁]")):
+            status = "error"
+        sp.attrs["status"] = status
+        sp.status = "success" if status == "success" else "error"
+        # [治理] 结果回执写入统一证据账本，供 SLO 与审计重建；失败不影响主流程。
+        try:
+            from governance import integration as _gov_int
+            _m = re.search(r"error_code=([A-Za-z0-9_]+)", str(result))
+            _gov_int.record_tool_outcome(tool_name, status, (time.time() - _t0) * 1000.0,
+                                         sender_id=str(sender_id or ""),
+                                         error_code=(_m.group(1) if _m else ""))
+        except Exception:
+            pass
+        return result
+
+
+async def _execute_tool_directly_impl(
     tool_name: str, args: dict, sender_id: str
 ) -> str:
     # 先解析 JSON 字符串，避免后续 args[arg_key] 索引出错
@@ -702,6 +711,31 @@ async def execute_tool_directly(
         return f"未知工具：{tool_name}"
     if not tool.get("is_active", True):
         return f"工具已下线：{tool_name}"
+    # [治理] 统一能力契约门禁：执行前判定，不因来源不同形成例外。
+    _gate = None
+    try:
+        from governance import integration as _gov_int
+        _gate = _gov_int.check_tool_gate(tool_name, tool, args=args, sender_id=sender_id)
+    except Exception as _gate_err:
+        logger.error("[治理] 契约门禁异常，失败关闭: %s", _gate_err)
+        _gate = {"action": "deny", "code": "CONTRACT_GATE_ERROR",
+                 "reason": "契约门禁内部异常，按失败关闭处理", "risk_tier": "high",
+                 "warnings": [], "issues": []}
+    if _gate.get("action") == "deny":
+        deny = AUPResult(
+            status="error",
+            data="契约门禁拒绝",
+            error_code=str(_gate.get("code") or "CONTRACT_BLOCKED"),
+            suggestion="%s（风险分层：%s）" % (_gate.get("reason") or "能力未通过执行前契约门禁",
+                                              _gate.get("risk_tier") or "high"),
+        )
+        if _qm:
+            _qm.aup_reject()
+        log_audit(tool_name, args, sender_id, deny.to_json(), 0.0, "denied",
+                  decision={"contract_gate": {"action": _gate.get("action"), "code": _gate.get("code"),
+                                              "risk_tier": _gate.get("risk_tier")}})
+        logger.warning("[治理] 门禁拒绝 %s：%s %s", tool_name, _gate.get("code"), _gate.get("reason"))
+        return _render_aup_result(deny)
     # [large-task] 安全防火墙：权限检查和审计日志
     from plugins.core_utils.security import (
         check_permission, check_tool_roles, check_search_budget, log_audit,
@@ -721,11 +755,21 @@ async def execute_tool_directly(
                 error_code="AUTONOMY_BLOCKED",
                 suggestion=_autonomy.reason or "该操作被自主策略判定为 L3",
             )
-            log_audit(tool_name, args, sender_id, deny.to_json(), 0.0, "denied")
+            log_audit(tool_name, args, sender_id, deny.to_json(), 0.0, "denied",
+                      decision=_autonomy.as_dict())
             logger.warning("[butler] 拦截 %s：%s", tool_name, _autonomy.reason)
             return _render_aup_result(deny)
     except Exception as _autonomy_err:
         logger.warning("[butler] 自主策略判定异常（按原流程继续）: %s", _autonomy_err)
+    _decision = _autonomy.as_dict() if _autonomy is not None else {}
+    if not isinstance(_decision, dict):
+        _decision = {}
+    if _gate is not None:
+        _decision["contract_gate"] = {
+            "action": _gate.get("action"), "code": _gate.get("code"),
+            "risk_tier": _gate.get("risk_tier"), "warnings": _gate.get("warnings") or [],
+        }
+    _decision = _decision or None
 
     allowed, reason = check_permission(tool_name, sender_id, DEFAULT_ADMIN)
     if allowed:
@@ -742,7 +786,7 @@ async def execute_tool_directly(
         )
         if _qm:
             _qm.aup_reject()
-        log_audit(tool_name, args, sender_id, deny.to_json(), 0.0, "denied")
+        log_audit(tool_name, args, sender_id, deny.to_json(), 0.0, "denied", decision=_decision)
         logger.info("[工具] %s | 状态: 拒绝 | 原因: %s", tool_name, reason)
         return _render_aup_result(deny)
 
@@ -885,6 +929,22 @@ async def execute_tool_directly(
     except Exception:
         pass
 
+    # P5 文件快照：写文件类工具在真正执行前保留原样，供 tools/rollback.py 逆序恢复
+    _snap_ctx = None
+    try:
+        from plugins.core_utils import file_snapshot as _file_snapshot
+        _snap_turn = ""
+        try:
+            from plugins.core_utils.correlation import current as _corr_current
+            _snap_turn = (_corr_current() or {}).get("turn_id") or ""
+        except Exception:
+            _snap_turn = ""
+        _snap_ctx = _file_snapshot.snapshot_before(tool_name, valid_params, turn_id=_snap_turn)
+        _file_snapshot.set_last(_snap_ctx)
+    except Exception as _snap_err:
+        logger.warning("[file_snapshot] 快照失败（工具继续执行）: %s", _snap_err)
+        _snap_ctx = None
+
     start_time = time.time()
     try:
         # @aup_tool 的 wrapper 永远是 async，但它内部对同步函数走 asyncio.to_thread；
@@ -896,11 +956,16 @@ async def execute_tool_directly(
             )
         else:
             result = await _await_with_heartbeat(tool_name, func(**valid_params))
+        try:
+            if _snap_ctx is not None:
+                _file_snapshot.snapshot_after(_snap_ctx, status="success")
+        except Exception as _snap_after_err:
+            logger.warning("[file_snapshot] 执行后哈希记录失败: %s", _snap_after_err)
 
         elapsed = time.time() - start_time
 
         # ===== 审计日志（成功） =====
-        log_audit(tool_name, args, sender_id, result.to_json() if isinstance(result, AUPResult) else str(result), elapsed, "success")
+        log_audit(tool_name, args, sender_id, result.to_json() if isinstance(result, AUPResult) else str(result), elapsed, "success", decision=_decision)
 
         # ===== 加分：白名单工具成功执行后 +5 =====
         try:
@@ -922,18 +987,20 @@ async def execute_tool_directly(
             rendered = result if isinstance(result, str) else str(result)
         if _autonomy is not None and _autonomy.warning:
             rendered = _autonomy.warning + "\n" + rendered
+        if _gate is not None and _gate.get("action") == "allow_with_warning" and _gate.get("warnings"):
+            rendered = "[契约门禁提示] " + "；".join(str(x) for x in _gate.get("warnings")) + "\n" + rendered
         return rendered
     except AUPError as e:
         # [AUP-集成] 协议异常专属渲染：AUPError -> AUPResult -> 结构化字符串
         elapsed = time.time() - start_time
-        log_audit(tool_name, args, sender_id, e.to_result().to_json(), elapsed, "failed")
+        log_audit(tool_name, args, sender_id, e.to_result().to_json(), elapsed, "failed", decision=_decision)
         if _qm:
             _qm.tool_fail(elapsed * 1000.0)
         logger.info(f"[工具] {tool_name} | 耗时 {elapsed:.2f}s | 状态: 失败 | AUP错误: {e.error_code}")
         return _render_aup_result(e.to_result())
     except TypeError as e:
         elapsed = time.time() - start_time
-        log_audit(tool_name, args, sender_id, str(e), elapsed, "failed")
+        log_audit(tool_name, args, sender_id, str(e), elapsed, "failed", decision=_decision)
         if _qm:
             _qm.tool_fail(elapsed * 1000.0)
         logger.info(f"[工具] {tool_name} | 耗时 {elapsed:.2f}s | 状态: 失败 | 错误: 参数类型错误")
@@ -941,7 +1008,7 @@ async def execute_tool_directly(
         return f"参数错误：{e}\n传入参数：{args}\n有效参数：{valid_params}"
     except ValueError as e:
         elapsed = time.time() - start_time
-        log_audit(tool_name, args, sender_id, str(e), elapsed, "failed")
+        log_audit(tool_name, args, sender_id, str(e), elapsed, "failed", decision=_decision)
         if _qm:
             _qm.tool_fail(elapsed * 1000.0)
         logger.info(f"[工具] {tool_name} | 耗时 {elapsed:.2f}s | 状态: 失败 | 错误: 参数值错误")
@@ -949,7 +1016,7 @@ async def execute_tool_directly(
         return f"参数值错误：{e}"
     except asyncio.TimeoutError as e:
         elapsed = time.time() - start_time
-        log_audit(tool_name, args, sender_id, str(e), elapsed, "failed")
+        log_audit(tool_name, args, sender_id, str(e), elapsed, "failed", decision=_decision)
         if _qm:
             _qm.tool_fail(elapsed * 1000.0)
         logger.info(f"[工具] {tool_name} | 耗时 {elapsed:.2f}s | 状态: 失败 | 错误: 超时")
@@ -957,7 +1024,7 @@ async def execute_tool_directly(
         return f"工具执行超时：{str(e)}"
     except Exception as e:
         elapsed = time.time() - start_time
-        log_audit(tool_name, args, sender_id, str(e), elapsed, "failed")
+        log_audit(tool_name, args, sender_id, str(e), elapsed, "failed", decision=_decision)
         if _qm:
             _qm.tool_fail(elapsed * 1000.0)
         logger.info(f"[工具] {tool_name} | 耗时 {elapsed:.2f}s | 状态: 失败 | 错误: {str(e)[:50]}")

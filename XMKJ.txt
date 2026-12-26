@@ -29,11 +29,8 @@
 │   ├── wcu_policy.json
 ├── data/
 │   ├── public_uploads/
-│   │   ├── public.pdf
 │   ├── users/
 │   │   ├── local-admin/
-│   │   ├── member-test/
-│   │   ├── other-user/
 │   │   ├── u_83b55818b306458f/
 │   │   ├── u_e6152501bd094457/
 │   │   ├── u_fa9def92d0564770/
@@ -185,7 +182,6 @@
 ├── secrets/
 │   ├── _state.json
 │   ├── bilibili_state.json
-│   ├── test_headers.json
 ├── tool_center/
 │   ├── __init__.py
 │   ├── db_manager.py
@@ -194,7 +190,6 @@
 │   ├── sync_tool_worker.py
 │   ├── tool_center.db
 ├── workspace/
-│   ├── divine_context_hb_test_user.json
 ├── .env.example
 ├── .gitignore
 ├── admin.py
@@ -225,7 +220,6 @@
 ├── profile.md
 ├── profile.md.example
 ├── PROJECT_GUIDE_LITE.md
-├── purify_smoke.py
 ├── README.md
 ├── requirements.txt
 ├── scheduler.db

@@ -194,9 +194,18 @@ async def build_surface(allow_shell: bool = False, text: str = ""):
         from hcq_plugins import get_host
 
         host = await get_host()
+        try:
+            from governance.catalog import plugin_allowed as _plugin_allowed
+        except Exception:
+            _plugin_allowed = None
         for tool in host.api.tools():
             if tool.name in existing:
                 continue
+            owner = str(getattr(tool, "owner", "") or "")
+            if _plugin_allowed is not None and owner:
+                _ok, _why = _plugin_allowed(owner)
+                if not _ok:
+                    continue
             surface.add(tool)
             existing.add(tool.name)
     except Exception:

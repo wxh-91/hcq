@@ -1,0 +1,197 @@
+{
+  "version": "1.1",
+  "route": "napcat",
+  "deployment_status": "policy_only_not_deployed",
+  "isolation_evidence_required_before_deployment": true,
+  "runtime_isolation": {
+    "containerized": true,
+    "base_runtime": "napcat",
+    "trigger": "group_at_bot_enters_container",
+    "mounts": [
+      {
+        "name": "task_workdir",
+        "mode": "rw",
+        "scope": "per_group_user"
+      }
+    ],
+    "no_host_access": true,
+    "forbidden_access": [
+      "windows_host",
+      "wsl_host",
+      "personal_files",
+      "android",
+      "system_control",
+      "keys_and_secrets"
+    ],
+    "high_risk_tools": "owner_only_or_external_approval",
+    "windows_control": "owner_only_outside_container",
+    "blocked_tool_categories": [
+      "host",
+      "windows",
+      "android",
+      "system",
+      "key",
+      "secret",
+      "network_admin"
+    ],
+    "blocked_tool_prefixes": [
+      "win_",
+      "windows_",
+      "android_",
+      "adb_",
+      "shell",
+      "powershell",
+      "host_"
+    ]
+  },
+  "group_delivery": {
+    "final_products_only": true,
+    "redact_content": true,
+    "forbidden_content": [
+      "internal_paths",
+      "logs",
+      "keys_and_secrets",
+      "intermediate_trace"
+    ]
+  },
+  "group_trigger": {
+    "mode": "group_at_bot",
+    "at_only_triggers": true,
+    "trailing_space_or_punctuation_ignored": true,
+    "empty_at_responds": true,
+    "empty_at_reply_style": "contextual_no_awkward_silence",
+    "fixed_templates": false
+  },
+  "identity": {
+    "user_identity": "qq_number",
+    "group_roles_equal": [
+      "owner",
+      "admin",
+      "member"
+    ],
+    "default_permission": "normal_user",
+    "group_role_maps_to_admin": false,
+    "admin_source": "unique_admin_explicit_promotion_only",
+    "admin_permission": "admin"
+  },
+  "task_scope": {
+    "per_group": true,
+    "per_user": true,
+    "key_format": "qq_group:{group_id}:user:{qq_id}",
+    "cleanup_ttl_hours": 24,
+    "cleanup_interval_minutes": 60
+  },
+  "resource_controls": {
+    "status": "pending_research_and_user_discussion",
+    "enforced": false,
+    "rate_limit_per_minute": null,
+    "max_queue_per_group": null,
+    "max_concurrent_per_group": null,
+    "max_concurrent_per_user": null,
+    "daily_token_budget_per_user": null,
+    "daily_token_budget_per_group": null,
+    "real_api_cost_guard": "pending",
+    "discussion_scope": [
+      "群场景限流",
+      "排队",
+      "日预算",
+      "防刷爆",
+      "真实 API 资金约束"
+    ],
+    "note": "预算与限流硬上限暂不设定，待 Agent 调研大厂额度规定并与用户讨论后由用户决定；讨论确认前不作为治理硬门禁"
+  },
+  "data_boundary": {
+    "record_scope": "group_member_at_bot_ai_chat_only",
+    "exclude": [
+      "group_settings",
+      "announcements",
+      "member_management",
+      "group_events",
+      "unrelated_group_chatter"
+    ],
+    "principles": [
+      "least_necessary",
+      "auditable",
+      "refusable"
+    ]
+  },
+  "responsibility_split": {
+    "group": {
+      "purpose": [
+        "chat",
+        "emotional_value"
+      ],
+      "carries_workflow": false,
+      "carries_deliverables": false
+    },
+    "private": {
+      "requires_friend": true,
+      "friend_flow": "normal_qq_official_no_governance_intervention",
+      "carries_workflow": true,
+      "carries_deliverables": true
+    }
+  },
+  "meme_database": {
+    "is_qq_test_prerequisite": false,
+    "strategy": "stabilize_qq_first_then_add",
+    "must_not_bypass_data_boundary_or_approval": true
+  },
+  "multi_user_extension_policy": {
+    "default_class": "local_only",
+    "github_napcat_plugins_reference_only": true,
+    "no_direct_admission_from_search": true,
+    "new_plugins_required_for_multi_user": true,
+    "do_not_shove_old_local_tools_into_multi_user": true,
+    "extension_classes": {
+      "package:android_control": "local_only",
+      "package:browser_mcp": "local_only",
+      "package:core_utils": "local_only",
+      "package:crawler": "general_under_boundary",
+      "package:data_utils": "local_only",
+      "package:delivery": "local_only",
+      "package:info_retrieval": "general_under_boundary",
+      "package:jm_tool": "local_only",
+      "package:proposal_center": "local_only",
+      "package:qq_chat_export": "local_only",
+      "package:scheduler": "local_only",
+      "package:system_ops": "local_only",
+      "package:visual_arts": "local_only",
+      "package:windows_control": "local_only",
+      "plugin:clock": "local_only",
+      "plugin:qq_chat_export": "local_only",
+      "plugin:sys_health": "local_only"
+    },
+    "general_under_boundary_rule": "通用型（如信息查询类）可在安全边界内下放；本地型工具不允许进入多用户场景"
+  },
+  "message_channel_owner": {
+    "decision_date": "2026-12-23",
+    "current_owner": "dsh-onebot-qq@0.12.1",
+    "current_owner_kind": "dsh_plugin",
+    "current_owner_status": "sole_production_message_channel",
+    "future_owner": "dsh-onebot-qq@0.12.1",
+    "future_owner_switch_condition": "only_after_10_plugin_admitted_and_real_napcat_qq_verified",
+    "sidecar_only": [
+      "dsh-qq-access@1.6.8"
+    ],
+    "sidecar_allowed_capabilities": [
+      "qzone_dynamic",
+      "qzone_interaction",
+      "emoticon",
+      "poke",
+      "group_history"
+    ],
+    "sidecar_forbidden_capabilities": [
+      "message_channel",
+      "private_chat_auto_reply",
+      "group_at_auto_reply",
+      "second_main_memory"
+    ],
+    "single_owner_required": true,
+    "previous_owner": "qq_bridge",
+    "previous_owner_kind": "hcq_runtime",
+    "switched_at": "2026-12-26",
+    "switch_decision": "user_directed_after_10_real_send_recall_verified",
+    "switch_note": "10号已安装并加载到生产DSH；qq_bridge保持未运行；群聊在容器隔离完成前groupPolicy=disabled；12号保持sidecar-only"
+  },
+  "safety_priority": "security_boundary"
+}

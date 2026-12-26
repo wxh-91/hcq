@@ -248,6 +248,13 @@ def record_auto_sop(prompt: str, chain: list) -> int | None:
     sid = cur.lastrowid
     conn.close()
     _cache["rows"] = None
+    # [治理] 自动沉淀只登记为 Skill 候选，不自动晋升为正式规范。
+    try:
+        from pathlib import Path as _Path
+        from governance.skills import submit_candidate_from_sop as _submit_skill_candidate
+        _submit_skill_candidate(prompt, chain, sop_id=sid, root=_Path(__file__).resolve().parent)
+    except Exception:
+        pass
     return sid
 
 

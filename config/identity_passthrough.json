@@ -1,0 +1,5 @@
+{
+  "mode": "enforce",
+  "shadow_log": "workspace/identity_shadow.jsonl",
+  "audit_log": "workspace/identity_audit.jsonl"
+}

@@ -87,6 +87,19 @@ def record(tool: str, args, result, turn_id: str = "", call_id: str = "",
             "args": _brief_args(args),
             "result": _clip(result, 600),
         }
+        # P5：写文件类工具标记 saved（已留快照）；其他工具标 not_reversible
+        try:
+            from plugins.core_utils import file_snapshot as _fs
+            _handle = _fs.consume_last()
+            if _handle and _handle.get("status") == "saved" and _handle.get("ids"):
+                item["snapshot"] = "saved"
+                item["snapshot_ids"] = list(_handle.get("ids") or [])
+            elif _fs.is_file_mutation(tool, args):
+                item["snapshot"] = "snapshot"
+            else:
+                item["snapshot"] = "not_reversible"
+        except Exception:
+            item["snapshot"] = "not_reversible"
         with _LOCK:
             with open(LEDGER_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(item, ensure_ascii=False) + "\n")

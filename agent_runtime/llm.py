@@ -28,28 +28,42 @@ def _looks_like_error(text: str) -> bool:
     return any(text.startswith(m) for m in markers)
 
 
+def _resolve_fallback(fallback: str) -> str:
+    """fallback 为空时实时读取 models.yaml 的 default_model（不写死模型名）。"""
+    fb = str(fallback or "").strip()
+    if fb:
+        return fb
+    try:
+        from cl import get_default_model
+        return get_default_model()
+    except Exception:
+        return ""
+
+
 def model_for(role: str, fallback: str) -> str:
     """Resolve a historical role alias (large_planner/large_executor/...)."""
+    fb = _resolve_fallback(fallback)
     try:
         from cl import resolve_model
         cfg = resolve_model(role)
         if cfg and str(cfg.get("kind") or "") != "c-end-web":
-            return str(cfg.get("id") or cfg.get("model") or fallback)
+            return str(cfg.get("id") or cfg.get("model") or fb)
     except Exception:
         pass
-    return fallback
+    return fb
 
 
 def safe_model(model: str, fallback: str) -> str:
     """Use the user's selected model when it is a normal API model."""
+    fb = _resolve_fallback(fallback)
     try:
         from cl import resolve_model
         cfg = resolve_model(model)
         if cfg and str(cfg.get("kind") or "") != "c-end-web":
-            return str(cfg.get("id") or cfg.get("model") or fallback)
+            return str(cfg.get("id") or cfg.get("model") or fb)
     except Exception:
         pass
-    return fallback
+    return fb
 
 
 async def call_text(model: str, messages: list, timeout: int = 180) -> Tuple[str, str]:

@@ -1,0 +1,14 @@
+entry = "main:QQChatExportPlugin"
+
+[metadata]
+name = "qq_chat_export"
+version = "1.0.0"
+author = "hcq"
+description = "自然语言导出 QQ 好友聊天记录，输出定稿纯文本"
+
+[dependence]
+pip = []
+mpm = []
+
+[plugin]
+enabled = true
