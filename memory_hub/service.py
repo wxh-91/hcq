@@ -355,13 +355,21 @@ class MemoryHub:
 
     def forget(self, *, memory_id: str = "", keyword: str = "") -> Dict[str, Any]:
         """Soft-forget; original raw archive and provenance are never deleted."""
+        kw = str(keyword or "").strip()
+        if not memory_id and not kw:
+            return {"status": "invalid", "forgotten": 0, "memory_ids": [],
+                    "message": "必须提供 memory_id 或非空 keyword，拒绝空条件批量遗忘"}
         conn = connect(self.root)
         try:
             now = _now()
             if memory_id:
                 rows = conn.execute("SELECT memory_id, content FROM memories WHERE memory_id = ? AND status != 'forgotten'", (memory_id,)).fetchall()
             else:
-                rows = conn.execute("SELECT memory_id, content FROM memories WHERE status != 'forgotten' AND content LIKE ?", (f"%{keyword}%",)).fetchall()
+                escaped = kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                rows = conn.execute(
+                    "SELECT memory_id, content FROM memories WHERE status != 'forgotten' AND content LIKE ? ESCAPE '\\'",
+                    (f"%{escaped}%",),
+                ).fetchall()
             if not rows:
                 return {"status": "not_found", "forgotten": 0, "message": "未找到匹配记忆"}
             with conn:

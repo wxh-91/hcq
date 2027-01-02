@@ -65,9 +65,23 @@ class TextTransformDetectionTest(unittest.TestCase):
 
 class TextTransformEntryTest(unittest.IsolatedAsyncioTestCase):
     async def test_real_input_uses_one_model_response_and_zero_tools(self):
+        import os
         from tests.eval.run_eval import _setup_sandbox, run_case
 
+        old_env = {k: os.environ.get(k) for k in ("PROJECT_ROOT", "HCQ_CONVERSATION_DIR", "HCQ_RECORD_LLM")}
+        old_cwd = os.getcwd()
         sandbox = _setup_sandbox()
+        try:
+            await self._run_real_input_case(run_case, sandbox)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            os.chdir(old_cwd)
+
+    async def _run_real_input_case(self, run_case, sandbox):
         case = {
             "case_id": "real-turn-41ffecfc1b-text-rewrite",
             "kind": "chat",

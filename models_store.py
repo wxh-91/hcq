@@ -106,7 +106,7 @@ def _norm_keys(value: Any) -> list:
 def _merge_provider(cfg: dict, provider_cfg: dict, provider_ref: str) -> tuple[dict, str]:
     merged = dict(cfg)
     for key in (
-        "base_url", "api_keys", "timeout", "supports_tools", "no_key_cooldown",
+        "base_url", "api_keys", "timeout", "supports_tools", "supports_vision", "rate_limit_rpm", "no_key_cooldown",
         "kind", "headers", "extra_headers", "context_window", "max_tokens",
     ):
         if key not in merged and key in provider_cfg:

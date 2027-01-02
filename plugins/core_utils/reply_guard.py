@@ -23,7 +23,8 @@ _WHITELIST_KEYS = {"file_path", "filepath", "path", "param_name", "param", "para
 _DANGEROUS_RE = re.compile(
     r"(?i)(rm\s+-rf|rm\s+-fr|mkfs\.|dd\s+if=|:\(\)\s*\{|chmod\s+[-+]?777|>\s*/dev/sd|"
     r"curl\s+[^|]{0,80}\|\s*(?:ba)?sh|wget\s+[^|]{0,80}\|\s*(?:ba)?sh|DROP\s+TABLE|"
-    r"shutil\.rmtree\s*\(\s*[\"']/|format\s+[a-z]:|del\s+/[sfq])"
+    r"shutil\.rmtree\s*\(\s*[\"']/|format\s+[a-z]:|del\s+/[sfq]|"
+    r"\b(?:127\.0\.0\.1|localhost|0\.0\.0\.0)\b)"
 )
 _FENCE_RE = re.compile(r"```[ \t]*(?:json|JSON)?[ \t]*\n?([\s\S]*?)```")
 

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Full AI entry proof for the P6 recall tool contract (offline replay)."""
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +9,18 @@ from tests.eval.run_eval import _setup_sandbox, _ledger_new, _ledger_size, run_c
 
 
 class P6RecallEntryTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._env = {k: os.environ.get(k) for k in ("PROJECT_ROOT", "HCQ_CONVERSATION_DIR", "HCQ_RECORD_LLM")}
+        self._cwd = os.getcwd()
+
+    async def asyncTearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        os.chdir(self._cwd)
+
     async def test_model_can_call_cross_date_full_recall(self):
         sandbox = _setup_sandbox()
         original = "唯一原话标记：" + "完整细节" * 100

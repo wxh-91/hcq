@@ -25,7 +25,7 @@ from aiohttp import web
 
 ADB_CANDIDATES = [
     os.getenv("ADB_BIN", ""),
-    "/mnt/c/platform-tools/platform-tools-latest-windows/platform-tools/adb.exe",
+    "/mnt/d/DevEnv/tools/platform-tools/platform-tools-latest-windows/platform-tools/adb.exe",
     "/usr/bin/adb",
     "adb",
 ]

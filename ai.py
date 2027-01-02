@@ -1267,7 +1267,7 @@ try:
         if not url:
             raise AUPError("MISSING_URL", "gui_shopping_assistant 必须提供目标站点 URL（页面定位由 DOM 文本判断）")
         _platform = "generic" 
-        _win_py = os.environ.get("HCQ_WIN_PYTHON") or next(iter(sorted(glob.glob("/mnt/c/Users/*/AppData/Local/Programs/Python/Python314/python.exe"))), "/mnt/c/Users/Public/AppData/Local/Programs/Python/Python314/python.exe")
+        _win_py = os.environ.get("HCQ_WIN_PYTHON") or "/mnt/d/DevEnv/runtimes/python314/python.exe"
         _script = r"C:\Users\Public\shop_tool.py"
         try:
             _qty = int(quantity) if str(quantity).isdigit() else 1
@@ -1334,7 +1334,7 @@ try:
     async def gui_shopping_login() -> str:
         """京东扫码登录：Windows Edge 弹窗等待扫码，登录态保存 shop_profile。"""
         import subprocess as _sp
-        _win_py = os.environ.get("HCQ_WIN_PYTHON") or next(iter(sorted(glob.glob("/mnt/c/Users/*/AppData/Local/Programs/Python/Python314/python.exe"))), "/mnt/c/Users/Public/AppData/Local/Programs/Python/Python314/python.exe")
+        _win_py = os.environ.get("HCQ_WIN_PYTHON") or "/mnt/d/DevEnv/runtimes/python314/python.exe"
         _script = r"C:\Users\Public\shop_login.py"
         logger.info("[gui_shopping_login] 启动扫码登录窗口")
         try:
@@ -2039,6 +2039,13 @@ async def _ask_ai_impl(user_id: str, prompt: str, chat_type: str = "private", gr
                 # 场景：QQ/微信找不到联系人、应用不在白名单、下载/盲点被拦。
                 # 这些拦截是"物理层已中止"的信号，必须由代码层直接收尾并如实告知，
                 # 否则模型会改用 win_shell、搜索框或按键模拟绕行，甚至谎报"已发送"。
+                # [WCU 硬闸检测] 从本轮工具结果中识别拦截码；未命中为空串，不触发收尾。
+                _halt_sig = "\n".join(str(_tr.get("output", "")) for _tr in results)
+                _halt_code = ""
+                for _wcu_code in WCU_HALT_CODES:
+                    if _wcu_code in _halt_sig:
+                        _halt_code = _wcu_code
+                        break
                 _bounced = False
                 if _halt_code in WCU_BOUNCE_CODES:
                     _proposal_ready = any(

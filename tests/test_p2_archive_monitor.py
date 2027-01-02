@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path("/home/wxh/robot")
@@ -186,10 +187,12 @@ class P2ArchiveMonitorTest(unittest.TestCase):
 
     def test_backfill_review_after_for_legacy_rejected(self):
         cid = "imp-legacy-reject"
+        rejected_at = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
+        expected_due = (datetime.strptime(rejected_at[:10], "%Y-%m-%d") + timedelta(days=14)).strftime("%Y-%m-%d")
         out_dir = ic.improvements_dir(self.sb) / cid
         out_dir.mkdir(parents=True)
         (out_dir / "candidate.json").write_text(json.dumps({
-            "status": "rejected", "rejected_at": "2026-12-19T13:34:22", "reject_reason": "历史记录",
+            "status": "rejected", "rejected_at": rejected_at, "reject_reason": "历史记录",
         }, ensure_ascii=False), encoding="utf-8")
         (out_dir / "cluster.json").write_text(json.dumps({"tool": "read_file", "error_code": "FORBIDDEN"}),
                                               encoding="utf-8")
@@ -197,10 +200,10 @@ class P2ArchiveMonitorTest(unittest.TestCase):
             f.write(json.dumps({"cycle_id": cid, "status": "rejected"}, ensure_ascii=False) + "\n")
         rows = ic.list_rejections(self.sb)
         self.assertEqual(1, len(rows))
-        self.assertEqual("2027-01-02", rows[0]["review_after"])  # 2026-12-19 + 14 天
+        self.assertEqual(expected_due, rows[0]["review_after"])
         self.assertFalse(rows[0]["review_due"])
         cand = json.loads((out_dir / "candidate.json").read_text(encoding="utf-8"))
-        self.assertEqual("2027-01-02", cand["review_after"])
+        self.assertEqual(expected_due, cand["review_after"])
 
 
 if __name__ == "__main__":

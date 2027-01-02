@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import time
 
@@ -290,7 +291,7 @@ def _run_win_auth(mode: str, url: str, profile: str) -> str:
     storage_state 统一存 Windows 侧 C:/Users/Public/cred_states\{profile}_state.json。
     """
     profile = _PROFILE_ALIASES.get(profile, profile)
-    win_py = os.environ.get("HCQ_WIN_PYTHON") or next(iter(sorted(glob.glob("/mnt/c/Users/*/AppData/Local/Programs/Python/Python314/python.exe"))), "/mnt/c/Users/Public/AppData/Local/Programs/Python/Python314/python.exe")
+    win_py = os.environ.get("HCQ_WIN_PYTHON") or "/mnt/d/DevEnv/runtimes/python314/python.exe"
     script = r"C:\Users\Public\win_auth_runner.py"
     # 兼容旧版：WSL secrets 里已存的 state 先同步到 Windows 侧
     if mode == "fetch":

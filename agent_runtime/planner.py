@@ -156,8 +156,10 @@ def _normalize_plan(raw: dict, goal: str, max_subtasks: int) -> dict:
         sid = _clip(item.get("id") or ("s%d" % idx), 16).replace(" ", "_")
         if not sid or sid in seen:
             sid = "s%d" % idx
+        suffix = 1
         while sid in seen:
-            sid = "s%d_%d" % (idx, len(seen))
+            sid = "s%d_%d" % (idx, suffix)
+            suffix += 1
         seen.add(sid)
         title = _clip(item.get("title") or item.get("description") or "", 20)
         goal_text = _clip(item.get("goal") or item.get("description") or "", 1200)

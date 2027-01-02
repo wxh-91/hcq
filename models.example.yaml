@@ -54,15 +54,18 @@ providers:
     timeout: 240
     supports_tools: true
 
-  # ---- Seed API 中转站：workbuddy 反代分组（该密钥只能调用本分组内模型）----
+  # ---- Seed API 中转站：满血分组（临时免费权限；该密钥只能调用本分组内模型）----
   seed:
     display_name: "models.codeseed.top"
-    comment: "Seed API 中转站｜workbuddy 反代分组：低成本 DeepSeek Flash 备选，用于批量或 A6 异常时备用执行。"
+    comment: "Seed API 中转站｜满血分组（临时权限）：glm-5.3 / glm-5.3-flash / glm-5.4 / kimi-k3 / kimi-k3.1-pro / kimi-k3.2-flash / deepseek-v4.1-flash-1214；实测全部支持 chat/JSON/tool calling/vision。"
     base_url: "https://models.codeseed.top/v1"
+    # 实测限流：30 请求/分钟（超限 429）
+    rate_limit_rpm: 30
     api_keys:
       - "<SEED_API_KEY>"
     timeout: 240
     supports_tools: true
+    supports_vision: true
 
 # ============================================================================
 #  二、models：真实模型 ID（唯一路由依据；键名 = 前端/API 模型名 = 日志里的 id）
@@ -89,11 +92,36 @@ models:
     model: gpt-6.3-astra
     comment: "A6 API 中转站｜极致性价比池（低价渠道优先按价格分流，适合大批量任务）。批量/短任务/低风险工具调用优先；不作为 Pro 的默认替代，仅在规划已明确时执行。"
 
-  # ---- Seed（workbuddy 反代分组）模型 ----
+  # ---- Seed 满血分组模型（实测 chat/JSON/tool calling/vision 全部可用）----
+  glm-5.3:
+    provider: seed
+    model: glm-5.3
+    comment: "Seed 满血分组｜GLM-5.3（支持工具/视觉）。"
+  glm-5.3-flash:
+    provider: seed
+    model: glm-5.3-flash
+    comment: "Seed 满血分组｜GLM-5.3-Flash（支持工具/视觉，偏速度）。"
+  glm-5.4:
+    provider: seed
+    model: glm-5.4
+    comment: "Seed 满血分组｜GLM-5.4（文本/工具/JSON 通过；视觉实测不稳定，标记 supports_vision=false）。"
+    supports_vision: false
+  kimi-k3:
+    provider: seed
+    model: kimi-k3
+    comment: "Seed 满血分组｜Kimi K3（支持工具/视觉）。"
+  kimi-k3.1-pro:
+    provider: seed
+    model: kimi-k3.1-pro
+    comment: "Seed 满血分组｜Kimi K3.1 Pro（支持工具/视觉）。"
+  kimi-k3.2-flash:
+    provider: seed
+    model: kimi-k3.2-flash
+    comment: "Seed 满血分组｜Kimi K3.2 Flash（支持工具/视觉，速度快）。"
   deepseek-v4.1-flash-1214:
     provider: seed
     model: deepseek-v4.1-flash-1214
-    comment: "Seed API 中转站（workbuddy 反代分组，权限仅该分组）；模型 deepseek-v4.1-flash-1214。低成本 DeepSeek flash 备选，用于批量或 A6 通道异常时的备用执行。"
+    comment: "Seed 满血分组｜DeepSeek V4.1 Flash 1214（支持工具/视觉，速度快）。"
 
 # ============================================================================
 #  三、role_aliases：岗位名 / 旧模型名 -> 真实模型 ID（仅兼容映射）

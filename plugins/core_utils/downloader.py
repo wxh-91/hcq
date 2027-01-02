@@ -87,10 +87,13 @@ def _new_task_id() -> str:
 
 
 def _unique_dest(stem: str) -> str:
-    base = os.path.join(DOWNLOAD_DIR, f"{stem}.mp4")
+    # 输出名来自模型/用户参数：只允许纯文件名，禁止 ../ 或 Windows 绝对路径逃出下载目录。
+    clean = os.path.basename(str(stem or "").replace("\\", "/")).strip()
+    clean = re.sub(r'[\x00<>:"/\\|?*]+', "_", clean).strip(". ") or "download"
+    base = os.path.join(DOWNLOAD_DIR, f"{clean}.mp4")
     n = 1
     while os.path.exists(base):
-        base = os.path.join(DOWNLOAD_DIR, f"{stem}_{n}.mp4")
+        base = os.path.join(DOWNLOAD_DIR, f"{clean}_{n}.mp4")
         n += 1
     return base
 

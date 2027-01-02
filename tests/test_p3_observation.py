@@ -78,7 +78,10 @@ class P3ObservationTest(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         return res
 
-    def _append_after(self, calls, fails, other_calls=0, ts="2026-12-20T10:00:00"):
+    def _append_after(self, calls, fails, other_calls=0, ts=None):
+        if ts is None:
+            # 观察期样本必须落在 applied_at 之后；用相对当前时间生成，避免测试写死旧日期后随日期推移失效。
+            ts = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
         with open(self.ledger, "a", encoding="utf-8") as f:
             for i in range(calls):
                 status = "error" if i < fails else "success"

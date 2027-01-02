@@ -412,16 +412,22 @@ def plugin_role_allowed(plugin_id: str, capability: str, *, root: Optional[Any] 
     policy = message_channel_policy(root=root)
     pid = str(plugin_id or "").strip()
     cap = str(capability or "").strip().lower()
+
+    def _same_plugin(candidate: str, declared: Any) -> bool:
+        """只认精确插件名或同包名的 @version 形式，避免前缀伪装成 owner/sidecar。"""
+        decl = str(declared or "").strip()
+        if not decl:
+            return False
+        return candidate == decl or candidate.split("@", 1)[0] == decl.split("@", 1)[0]
+
     sidecars = [str(x) for x in policy.get("sidecar_only") or []]
-    is_sidecar = any(pid == s or pid.startswith(s.split("@", 1)[0]) for s in sidecars)
+    is_sidecar = any(_same_plugin(pid, s) for s in sidecars)
     if is_sidecar:
         allowed = cap in set(str(x).lower() for x in policy.get("sidecar_allowed_capabilities") or [])
         return {"allowed": bool(allowed), "role": "sidecar",
                 "reason": "SIDECAR_CAPABILITY_ALLOWED" if allowed else "SIDECAR_FORBIDDEN_CAPABILITY"}
-    if pid in (policy.get("current_owner"), policy.get("future_owner")) or \
-            pid.startswith(str(policy.get("future_owner") or "").split("@", 1)[0]):
-        is_owner = pid == str(policy.get("current_owner") or "") or \
-            pid.startswith(str(policy.get("future_owner") or "").split("@", 1)[0])
-        return {"allowed": bool(is_owner), "role": "owner" if is_owner else "unknown",
-                "reason": "MESSAGE_CHANNEL_OWNER" if is_owner else "UNKNOWN_ROLE"}
+    is_owner = _same_plugin(pid, policy.get("current_owner")) or \
+        _same_plugin(pid, policy.get("future_owner"))
+    if is_owner:
+        return {"allowed": True, "role": "owner", "reason": "MESSAGE_CHANNEL_OWNER"}
     return {"allowed": False, "role": "unknown", "reason": "UNKNOWN_PLUGIN_ROLE_FAIL_CLOSED"}

@@ -207,7 +207,8 @@ def risk_tier(desc: Any, runtime: Optional[Dict[str, Any]] = None) -> str:
             or tool_name in KNOWN_DANGER_TOOLS
             or effect.get("reversible") is False and impact not in ("none", "read")):
         return "high"
-    if impact in ("write", "external") or desc.get("data", {}).get("egress") in ("external", "allowlisted"):
+    data = desc.get("data") if isinstance(desc.get("data"), dict) else {}
+    if impact in ("write", "external") or data.get("egress") in ("external", "allowlisted"):
         return "medium"
     if impact in ("none", "read"):
         return "low"
@@ -230,7 +231,8 @@ def _consistency_issues(desc: Dict[str, Any], runtime: Optional[Dict[str, Any]])
         issues.append(_issue("CONTRACT_MISMATCH", "effect.impact",
                              "契约声明 %s，但运行时未标记危险/需确认" % impact))
     if runtime.get("roles") is not None:
-        expected = set(str(r) for r in (desc.get("authorization", {}).get("roles") or []))
+        auth = desc.get("authorization") if isinstance(desc.get("authorization"), dict) else {}
+        expected = set(str(r) for r in (auth.get("roles") or []))
         actual = set(str(r) for r in (runtime.get("roles") or []))
         if expected and actual and expected != actual:
             issues.append(_issue("CONTRACT_MISMATCH", "authorization.roles",
@@ -238,14 +240,27 @@ def _consistency_issues(desc: Dict[str, Any], runtime: Optional[Dict[str, Any]])
     return issues
 
 
-def _bypass_active(bypass: Optional[Dict[str, Any]], now: float) -> bool:
+def _bypass_active(bypass: Optional[Dict[str, Any]], now: float,
+                   capability: str = "", tool_name: str = "") -> bool:
     if not isinstance(bypass, dict):
         return False
     try:
         exp = float(bypass.get("expires_at") or 0)
     except Exception:
         return False
-    return exp > now and bool(bypass.get("approver")) and bool(bypass.get("reason")) and bool(bypass.get("scope"))
+    scope = str(bypass.get("scope") or "").strip()
+    if not (exp > now and bypass.get("approver") and bypass.get("reason") and scope):
+        return False
+    if not capability and not tool_name:
+        return True
+    targets = [t for t in (capability, tool_name) if t]
+    for target in targets:
+        if scope == target:
+            return True
+        pat = r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(target)
+        if re.search(pat, scope):
+            return True
+    return False
 
 
 def _result(action: str, code: str, reason: str, *, capability: str = "", risk: str = "high",
@@ -270,10 +285,11 @@ def evaluate_gate(desc: Optional[Dict[str, Any]], *, runtime: Optional[Dict[str,
                   extra_issues: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
     """执行前门禁。返回 action: allow | allow_with_warning | deny。"""
     now = time.time() if now is None else float(now)
-    cap_id = str((desc or {}).get("id") or (runtime or {}).get("tool_name") or "unknown")
-    risk = risk_tier(desc, runtime) if desc else "high"
     if not isinstance(desc, dict):
+        cap_id = str((runtime or {}).get("tool_name") or "unknown")
         return _result("deny", "CONTRACT_MISSING", "能力未声明契约，不能执行", capability=cap_id, risk="high")
+    cap_id = str(desc.get("id") or (runtime or {}).get("tool_name") or "unknown")
+    risk = risk_tier(desc, runtime)
     issues = list(extra_issues or []) + validate_descriptor(desc)
     issues.extend(_consistency_issues(desc, runtime))
 
@@ -282,19 +298,29 @@ def evaluate_gate(desc: Optional[Dict[str, Any]], *, runtime: Optional[Dict[str,
         return _result("deny", "CONTRACT_INCOMPATIBLE", compat_issues[0]["message"],
                        capability=cap_id, risk=risk, issues=issues)
 
-    # 带范围、期限与审批来源的应急旁路可以越过停用/字段缺陷，但不能越过兼容性。
-    if _bypass_active(bypass, now):
+    # 身份边界不可被应急旁路绕过：旁路只越过停用/字段缺陷。
+    principal = principal or {}
+    data = desc.get("data") if isinstance(desc.get("data"), dict) else {}
+    auth = desc.get("authorization") if isinstance(desc.get("authorization"), dict) else {}
+    needs_identity = bool(auth.get("identity_required")) or data.get("egress") in ("external", "allowlisted")
+    if needs_identity and not principal.get("authenticated", False):
+        return _result("deny", "IDENTITY_REQUIRED", "该能力需要可信身份，当前请求未通过身份认证",
+                       capability=cap_id, risk=risk, issues=issues)
+
+    tool_name = str((runtime or {}).get("tool_name") or cap_id.replace("tool:", ""))
+    # 带范围、期限与审批来源的应急旁路可以越过停用/字段缺陷，但不能越过兼容性或身份约束。
+    if _bypass_active(bypass, now, capability=cap_id, tool_name=tool_name):
         return _result("allow_with_warning", "EMERGENCY_BYPASS",
                        "已使用受范围、期限和审计约束的应急旁路", capability=cap_id,
                        risk=risk, issues=issues, warnings=["应急旁路生效: %s" % bypass.get("reason")],
                        bypass=bypass)
 
-    lifecycle = desc.get("lifecycle") or {}
+    lifecycle = desc.get("lifecycle") if isinstance(desc.get("lifecycle"), dict) else {}
     status = str(lifecycle.get("status") or "")
     if disabled or status in ("disabled", "inactive", "retired"):
         return _result("deny", "CAPABILITY_DISABLED", "能力已被停用或处于非活跃状态",
                        capability=cap_id, risk=risk, issues=issues)
-    if status in ("quarantined", "review_required") and risk in ("high", "medium"):
+    if status in ("quarantined", "review_required"):
         return _result("deny", "CAPABILITY_QUARANTINED", "能力处于隔离/待审查状态，不能执行",
                        capability=cap_id, risk=risk, issues=issues)
 
@@ -313,13 +339,6 @@ def evaluate_gate(desc: Optional[Dict[str, Any]], *, runtime: Optional[Dict[str,
         return _result("deny", code, hard_issues[0]["message"], capability=cap_id, risk=risk, issues=issues)
 
     # 外部出口/敏感数据：未认证主体不能触发；高风险动作要求 admin。
-    principal = principal or {}
-    data = desc.get("data") or {}
-    auth = desc.get("authorization") or {}
-    needs_identity = bool(auth.get("identity_required")) or data.get("egress") in ("external", "allowlisted")
-    if needs_identity and not principal.get("authenticated", False):
-        return _result("deny", "IDENTITY_REQUIRED", "该能力需要可信身份，当前请求未通过身份认证",
-                       capability=cap_id, risk=risk, issues=issues)
     if risk == "high" and needs_identity and str(principal.get("role") or "") != "admin":
         return _result("deny", "FORBIDDEN", "高风险外部能力只允许管理员身份执行",
                        capability=cap_id, risk=risk, issues=issues)

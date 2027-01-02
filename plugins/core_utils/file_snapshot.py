@@ -47,7 +47,9 @@ def snapshot_root() -> Path:
 
 def safe_turn_id(turn_id: Any) -> str:
     text = re.sub(r"[^0-9A-Za-z_.-]", "_", str(turn_id or ""))[:80]
-    return text or "no-turn"
+    if not text or text in (".", ".."):
+        return "no-turn"
+    return text
 
 
 def _resolve_target(raw: Any) -> str:

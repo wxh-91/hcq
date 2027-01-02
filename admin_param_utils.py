@@ -92,15 +92,21 @@ def _normalize_args(args: dict, valid_param_names: set) -> dict:
         if target is None:
             out[k] = v
         else:
-            out.setdefault(target, v)
-        used.add(k)
-    # 仍未提供的关键参数：从剩余别名里再兜一次
+            if target not in out:
+                out[target] = v
+                used.add(k)
+            else:
+                out.setdefault(target, v)
+    # 仍未提供的关键参数：从剩余别名里再兜一次（已被规范名消费的 key 不得重复映射到另一个参数）
     for canon, alts in _SYNONYM_GROUPS:
         if canon in valid_param_names and canon not in out:
             for a in sorted(alts):
                 for k, v in args.items():
+                    if k in valid_param_names or k in used:
+                        continue
                     if _norm_key(k) == _norm_key(a):
                         out[canon] = v
+                        used.add(k)
                         break
                 if canon in out:
                     break

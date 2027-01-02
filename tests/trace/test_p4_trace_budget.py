@@ -12,15 +12,28 @@ from pathlib import Path
 
 ROOT = Path("/home/wxh/robot")
 SB = Path(tempfile.mkdtemp(prefix="hcq_p4_test_"))
+_ENV_KEYS = ("PROJECT_ROOT", "HCQ_TRACE_DIR", "HCQ_AGENT_TOKEN_BUDGET")
+_OLD_ENV = {k: os.environ.get(k) for k in _ENV_KEYS}
 os.environ["PROJECT_ROOT"] = str(SB)
 os.environ["HCQ_TRACE_DIR"] = str(SB / "workspace" / "traces")
 os.environ["HCQ_AGENT_TOKEN_BUDGET"] = "10"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from plugins.core_utils import correlation, trace
-from agent_runtime import config, orchestrator, store
-from tools import trace_report
+# 只在导入时注入沙盒环境（让 store/trace 在导入期捕获 SB 根路径），
+# 导入完立即恢复，避免 pytest 收集期污染其他测试模块。
+try:
+    from plugins.core_utils import correlation, trace
+    from agent_runtime import config, orchestrator, store
+    from tools import trace_report
+    # 其他测试可能更早导入 trace；显式把落盘根目录钉到本用例沙盒 SB。
+    trace._ROOT = str(SB)
+finally:
+    for _k, _v in _OLD_ENV.items():
+        if _v is None:
+            os.environ.pop(_k, None)
+        else:
+            os.environ[_k] = _v
 
 PASS = []
 
@@ -45,6 +58,12 @@ def make_tree(turn_id: str) -> None:
 
 
 def test_trees() -> None:
+    # trace 模块在收集期已捕获 SB 作为根目录，其他测试执行时产生的 span
+    # 也可能落到同一目录；先清空本用例的 trace 文件再只统计这三棵树。
+    trace_dir = SB / "workspace" / "traces"
+    if trace_dir.exists():
+        for path in trace_dir.glob("*.jsonl"):
+            path.unlink()
     for i in range(3):
         make_tree("turn-p4-%d" % i)
     spans = trace_report._traces(SB, "")
